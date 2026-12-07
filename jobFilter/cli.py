@@ -219,6 +219,40 @@ def cmd_excel(args) -> int:
     return 0
 
 
+def cmd_history(args) -> int:
+    """Export the application ledger: what was sent, when, and where it stands.
+
+    Separate from `excel`, which exports open postings. The postings expire and the
+    database is a single file on one laptop; this is the record worth keeping
+    somewhere else.
+    """
+    from jobFilter.excel import applications_csv, write_applications_excel
+    from jobFilter.store import Store
+    store = Store(DB_PATH)
+    apps = store.list_applications(status=args.status)
+    open_q: dict[str, int] = {}
+    for q in store.questions(status="open"):
+        open_q[q["job_id"]] = open_q.get(q["job_id"], 0) + 1
+    events = store.application_event_map([a["job_id"] for a in apps])
+    for a in apps:
+        a["open_questions"] = open_q.get(a["job_id"], 0)
+        a["events"] = events.get(a["job_id"], [])
+    label = args.status or "all"
+    stamp = today_local()
+    if args.csv:
+        out = args.out or EXCEL_DIR / f"applications-{label}-{stamp}.csv"
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        # utf-8-sig: Excel on macOS reads a plain UTF-8 CSV as Latin-1 and mangles
+        # any non-ASCII company name.
+        Path(out).write_text(applications_csv(apps), encoding="utf-8-sig")
+    else:
+        out = write_applications_excel(apps, args.out or EXCEL_DIR / f"applications-{label}-{stamp}.xlsx")
+    counts = store.application_counts()
+    log(f"{len(apps)} applications -> {out}")
+    log("  " + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
+    return 0
+
+
 def cmd_serve(args) -> int:
     from jobFilter.server import serve
     serve(DB_PATH, host=args.host, port=args.port)
@@ -302,7 +336,7 @@ def cmd_apply(args) -> int:
 
 
 # ----- parser -------------------------------------------------------------
-SUBCOMMANDS = {"run", "validate", "list", "excel", "serve", "schedule", "apply", "profile", "screen"}
+SUBCOMMANDS = {"run", "validate", "list", "excel", "history", "serve", "schedule", "apply", "profile", "screen"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -341,6 +375,12 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             c.add_argument("--source", choices=["hiringcafe", "simplify", "startupjobs", "applyguy", "speedyapply"], help="only this source")
         c.set_defaults(func=fn)
+
+    h = sub.add_parser("history", help="export the application ledger (submitted, interviewing, ...) to .xlsx or .csv")
+    h.add_argument("--status", help="only this application status, e.g. submitted")
+    h.add_argument("--csv", action="store_true", help="write a flat .csv instead of a workbook")
+    h.add_argument("--out", type=Path)
+    h.set_defaults(func=cmd_history)
 
     s = sub.add_parser("serve", help="local web UI")
     s.add_argument("--host", default="127.0.0.1")

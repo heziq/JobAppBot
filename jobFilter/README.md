@@ -123,6 +123,23 @@ SQLite at `data/jobs.db` (`store.py`).
 Daily workbook: `run` regenerates `data/excel/<today>.xlsx` from all jobs
 first seen today, so repeated scans keep one file per day.
 
+Outcomes after submitting: `submitted -> oa -> interview -> offer -> rejected`
+are statuses you set by hand (the engine stops at `submitted`; the rest arrives by
+email). The Applications tab has a dropdown for them, and every status change --
+yours or the engine's -- appends a row to `application_events`, which is the
+timeline shown under the application and exported as its own sheet. Applications
+written before that table existed are backfilled from `submitted_at` /
+`updated_at` and marked `source='backfill'`; the few imported records with no date
+at all get no event rather than an invented one.
+
+Application ledger: `history` exports the `applications` table instead -- what
+was sent, when, by hand or by the engine, and where it stands -- to
+`data/excel/applications-<status>-<date>.xlsx` (sheet per status) or, with
+`--csv`, one flat file. The Applications tab has the same two as download
+buttons (`GET /api/applications/export?format=xlsx|csv&status=`). Unlike the
+jobs export this one includes the rows imported from the old dashboard, which
+carry a `filter_reason` to keep them out of the Jobs list.
+
 ## CLI
 
 ```
@@ -130,6 +147,7 @@ python -m jobFilter run [URL] [--no-rules] [--no-store] [--new-only] [--xlsx PAT
 python -m jobFilter validate
 python -m jobFilter list  [--since HOURS | --date YYYY-MM-DD]
 python -m jobFilter excel [--since HOURS | --date YYYY-MM-DD] [--out PATH]
+python -m jobFilter history [--status submitted] [--csv] [--out PATH]
 python -m jobFilter serve [--host 127.0.0.1] [--port 8765]
 python -m jobFilter schedule [--interval 3600] [--wait]
 ```

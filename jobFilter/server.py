@@ -5,7 +5,8 @@
 Jobs:          GET /api/dates, /api/jobs?since=24|date=YYYY-MM-DD, /api/job?id=, /api/runs
 Scanning:      GET/POST /api/scan (status / start with saved settings)
 Screening:     POST /api/screen {job_id}, /api/screen-batch {job_ids} (background; /api/jobs rows carry `screening`)
-Applications:  GET /api/engine, /api/applications?status=, /api/application?id=, /api/log?id=&lines=
+Applications:  GET /api/engine, /api/applications?status=, /api/application?id=, /api/log?id=&lines=,
+                   /api/applications/export?format=xlsx|csv&status=
                POST /api/applications/queue {job_id}, /status {job_id,status,note}, /retry {job_id},
                     /stop {job_id}, /delete {job_id}, /unavailable {job_id,unavailable,note}
                POST /api/questions/answer {id, answer, save}
@@ -19,6 +20,7 @@ import mimetypes
 import shutil
 import threading
 import urllib.parse
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -45,11 +47,14 @@ def make_handler(store: Store, config_path: Path | None = None):
             super().log_message(fmt, *args)
 
         # ----- helpers ------------------------------------------------
-        def _send(self, status: int, body: bytes, ctype: str) -> None:
+        def _send(self, status: int, body: bytes, ctype: str,
+                  headers: dict[str, str] | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -105,13 +110,46 @@ def make_handler(store: Store, config_path: Path | None = None):
                     st["counts"] = store.application_counts()
                     st["open_questions"] = len(store.questions(status="open"))
                     self._json(st)
+                elif p == "/api/applications/export":
+                    # The ledger as a file: the postings expire and this database is
+                    # one file on one laptop, so the record of what was actually sent
+                    # has to be able to leave the app. Built in memory and streamed
+                    # as a download rather than written to data/excel, so clicking it
+                    # twice does not leave stale copies behind.
+                    import io
+                    from jobFilter import excel as xl
+                    apps = store.list_applications(status=q.get("status"))
+                    open_q: dict[str, int] = {}
+                    for oq in store.questions(status="open"):
+                        open_q[oq["job_id"]] = open_q.get(oq["job_id"], 0) + 1
+                    events = store.application_event_map([a["job_id"] for a in apps])
+                    for a in apps:
+                        a["open_questions"] = open_q.get(a["job_id"], 0)
+                        a["events"] = events.get(a["job_id"], [])
+                    stamp = datetime.now().strftime("%Y-%m-%d")
+                    label = q.get("status") or "all"
+                    if q.get("format") == "csv":
+                        # utf-8-sig: Excel reads a plain UTF-8 CSV as Latin-1 and
+                        # mangles any non-ASCII company name.
+                        body = xl.applications_csv(apps).encode("utf-8-sig")
+                        ctype, ext = "text/csv; charset=utf-8", "csv"
+                    else:
+                        buf = io.BytesIO()
+                        xl.applications_workbook(apps).save(buf)
+                        body = buf.getvalue()
+                        ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                        ext = "xlsx"
+                    self._send(200, body, ctype, {
+                        "Content-Disposition": f'attachment; filename="applications-{label}-{stamp}.{ext}"'})
                 elif p == "/api/applications":
                     apps = store.list_applications(status=q.get("status"))
                     open_q = {}
                     for oq in store.questions(status="open"):
                         open_q[oq["job_id"]] = open_q.get(oq["job_id"], 0) + 1
+                    events = store.application_event_map([a["job_id"] for a in apps])
                     for a in apps:
                         a["open_questions"] = open_q.get(a["job_id"], 0)
+                        a["events"] = events.get(a["job_id"], [])
                         a["review"] = store.get(a["job_id"])["review"]
                         a["resume_version"] = _resume_label(a)
                         a["cover_letter"] = _cover_letter(a)
@@ -121,6 +159,7 @@ def make_handler(store: Store, config_path: Path | None = None):
                     if not a:
                         return self._json({"error": "not found"}, 404)
                     a["questions"] = store.questions(job_id=a["job_id"])
+                    a["events"] = store.application_events(a["job_id"])
                     a["review"] = store.get(a["job_id"])["review"]
                     a["resume_version"] = _resume_label(a)
                     a["cover_letter"] = _cover_letter(a)

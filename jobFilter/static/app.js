@@ -8,8 +8,12 @@ async function api(path, body) {
   return r.json();
 }
 const VIA_LABEL = { hiringcafe: 'hiring.cafe', simplify: 'Simplify', startupjobs: 'startup.jobs', applyguy: 'ApplyGuy', speedyapply: 'SpeedyApply' };
-const STATUS_CLASS = { queued: '', running: 'warn', review_ready: 'ok', needs_answer: 'warn', needs_cover_letter: 'warn', needs_login: 'warn', captcha: 'warn', already_applied: '', unavailable: '', failed: 'bad', submitted: 'ok', rejected: 'bad', skipped: '' };
-const STATUS_LABEL = { queued: 'queued', running: 'working', review_ready: 'ready to submit', needs_answer: 'needs your answer', needs_cover_letter: 'writing cover letter', needs_login: 'needs login / code', captcha: 'CAPTCHA', already_applied: 'already applied', unavailable: 'unavailable', failed: 'failed', submitted: 'submitted', rejected: 'rejected', skipped: 'not submitted' };
+const STATUS_CLASS = { queued: '', running: 'warn', review_ready: 'ok', needs_answer: 'warn', needs_cover_letter: 'warn', needs_login: 'warn', captcha: 'warn', already_applied: '', unavailable: '', failed: 'bad', submitted: 'ok', oa: 'warn', interview: 'ok', offer: 'ok', rejected: 'bad', skipped: '' };
+const STATUS_LABEL = { queued: 'queued', running: 'working', review_ready: 'ready to submit', needs_answer: 'needs your answer', needs_cover_letter: 'writing cover letter', needs_login: 'needs login / code', captcha: 'CAPTCHA', already_applied: 'already applied', unavailable: 'unavailable', failed: 'failed', submitted: 'submitted', oa: 'online assessment', interview: 'interview', offer: 'offer', rejected: 'rejected', skipped: 'not submitted' };
+// What can happen after an application goes out, in pipeline order. The engine never
+// sets these -- it stops at `submitted`, and the rest arrives by email -- so they are
+// the one part of an application's status that only you can record.
+const OUTCOME_STATUSES = ['submitted', 'oa', 'interview', 'offer', 'rejected'];
 const CLOSED_STATUSES = ['unavailable', 'already_applied'];
 const badge = st => st ? `<span class="badge ${STATUS_CLASS[st] || ''}">${esc(STATUS_LABEL[st] || st)}</span>` : '';
 const SP_LABEL = { likely: 'sponsor: likely', unlikely: 'sponsor: unlikely', unknown: 'sponsor: unknown' };
@@ -525,12 +529,13 @@ const expandedApps = new Set(), applicationDrafts = new Map();
 const savingAnswers = new Set();
 const workingApplication = a => ['running', 'queued'].includes(a.status);
 // Terminal: the attempt is over. Everything else stays pinned at the top of Applications.
-const TERMINAL_STATUSES = ['submitted', 'rejected', 'already_applied', 'unavailable', 'failed', 'skipped'];
+const TERMINAL_STATUSES = ['submitted', 'oa', 'interview', 'offer', 'rejected', 'already_applied', 'unavailable', 'failed', 'skipped'];
 const ATTENTION_STATUSES = ['review_ready', 'needs_answer', 'needs_login', 'captcha'];
 const attentionApplication = a => ATTENTION_STATUSES.includes(a.status);
 // Pinned until the attempt reaches a terminal state, whatever the job's suitability.
 const activeApplication = a => !TERMINAL_STATUSES.includes(a.status);
-const APP_GROUPS = [['active', 'Active'], ['failed', 'Failed'], ['submitted', 'Submitted'], ['rejected', 'Rejected'],
+const APP_GROUPS = [['active', 'Active'], ['failed', 'Failed'], ['offer', 'Offer'], ['interview', 'Interview'],
+  ['oa', 'Online assessment'], ['submitted', 'Submitted'], ['rejected', 'Rejected'],
   ['already_applied', 'Already applied'], ['unavailable', 'Unavailable'], ['skipped', 'Not submitted']];
 const applicationGroup = a => activeApplication(a) ? 'active' : a.status;
 const appGroupChoices = new Map();
@@ -698,12 +703,32 @@ async function loadSettings() {
     (i === 0 ? renderApplicationSettings : renderScreeningSettings)(res.value);
   }
 }
+// What you heard back, as a dropdown rather than the Jobs tab's one cycling button:
+// a rejection arriving three stages in should not need four clicks through states the
+// application never had, and the stages themselves are not a cycle.
+function outcomePicker(a) {
+  const options = OUTCOME_STATUSES.map(st =>
+    `<option value="${st}"${a.status === st ? ' selected' : ''}>${esc(STATUS_LABEL[st])}</option>`).join('');
+  const current = OUTCOME_STATUSES.includes(a.status) ? '' : `<option value="" selected>${esc(STATUS_LABEL[a.status] || a.status)}</option>`;
+  return `<select data-act="outcome" title="Record what you heard back. Every change is kept in the history below.">${current}${options}</select>
+    <span data-outcome-status class="muted" role="status"></span>`;
+}
+
+function eventTimeline(events) {
+  // Oldest first: this is a history, and reading it in order is the point.
+  return `<ol class="timeline">${events.map(e => `<li>${badge(e.to_status)}
+    <span class="muted">${esc(fmt(e.at))}${e.source === 'backfill' ? ' · reconstructed from the old record' : e.source === 'engine' ? ' · by the engine' : ''}</span>
+    ${e.note ? `<div class="muted" style="white-space:normal">${esc(e.note)}</div>` : ''}</li>`).join('')}</ol>`;
+}
+
 function appDetails(a) {
   const j = a.job, qs = (a.questions || []).filter(q => q.status === 'open');
   const draft = applicationDrafts.get(a.job_id) || {};
   return `<div class="details">
     <dl class="kv">
       <dt>Status</dt><dd>${badge(a.status)} <span class="muted">attempt ${a.attempts}, updated ${fmt(a.updated_at)}</span></dd>
+      ${['queued','running'].includes(a.status) ? '' : `<dt>Outcome</dt><dd>${outcomePicker(a)}</dd>`}
+      ${(a.events || []).length ? `<dt>History</dt><dd>${eventTimeline(a.events)}</dd>` : ''}
       <dt>Provider</dt><dd>${providerName(a.engine)}</dd>
       <dt>Submitted</dt><dd>${a.submitted_at ? fmt(a.submitted_at) + (a.submitted_at_estimated ? ' (estimated from legacy last update)' : '') : 'Not recorded'}</dd>
       ${a.settings ? `<dt>Model</dt><dd>${esc(a.engine === 'codex-playwright' ? a.settings.codex_model : a.settings.model)}${a.engine === 'codex-playwright' ? ' · thinking: ' + esc(a.settings.codex_reasoning_effort || 'model default') : ''}</dd>` : ''}
@@ -743,7 +768,7 @@ function renderApps() {
   $('#count').textContent = Object.entries(counts).map(([k, v]) => `${v} ${STATUS_LABEL[k] || k}`).join(' · ');
   updateAttention(apps.filter(attentionApplication).length);
   if (!apps.length) { $('#apps').innerHTML = '<div class="empty">No applications yet. Open a job in Jobs to prepare an application or mark it submitted.</div>'; return; }
-  const order = ['needs_answer', 'review_ready', 'needs_login', 'captcha', 'running', 'needs_cover_letter', 'queued', 'failed', 'already_applied', 'unavailable', 'submitted', 'skipped'];
+  const order = ['needs_answer', 'review_ready', 'needs_login', 'captcha', 'offer', 'interview', 'oa', 'running', 'needs_cover_letter', 'queued', 'failed', 'already_applied', 'unavailable', 'submitted', 'skipped'];
   const sort = $('#appSort').value;
   const recent = (x, y) => (y.updated_at || '').localeCompare(x.updated_at || '') || x.job_id.localeCompare(y.job_id);
   apps.sort((x, y) => {
@@ -757,7 +782,7 @@ function renderApps() {
     if (sort === 'company') return (x.job.company || '').localeCompare(y.job.company || '') || recent(x, y);
     return recent(x, y);
   });
-  const visible = apps.filter(a => !$('#unfinishedOnly').checked || !['submitted','already_applied','unavailable','skipped'].includes(a.status));
+  const visible = apps.filter(a => !$('#unfinishedOnly').checked || !['submitted','rejected','already_applied','unavailable','skipped'].includes(a.status));
   const questions = new Map([...$('#apps').querySelectorAll('.q')].map(q => [q.dataset.qid, q]));
   const renderApp = (a, rank) => `<div class="app ${expandedApps.has(a.job_id) ? 'open' : ''} ${a.status === 'running' ? 'working' : ''}" data-id="${esc(a.job_id)}">
       <div class="row">
@@ -870,6 +895,26 @@ async function submitApplicationAnswer(el, act) {
     buttons.forEach(b => b.disabled = false);
   }
 }
+// Recording an outcome: one request, and the timeline below it grows by a line.
+$('#apps').addEventListener('change', async e => {
+  const picker = e.target.closest('[data-act="outcome"]');
+  if (!picker) return;
+  const card = picker.closest('.app');
+  const id = card?.dataset.id, status = picker.value;
+  if (!id || !status) return;
+  const message = card.querySelector('[data-outcome-status]');
+  picker.disabled = true;
+  if (message) message.textContent = 'Saving…';
+  try {
+    const r = await api('/api/applications/status', { job_id: id, status, note: card.querySelector('[data-note]')?.value || '' });
+    if (r.error) throw new Error(r.error);
+    await loadApps();
+    if (tab === 'jobs') await load();
+  } catch (err) {
+    picker.disabled = false;
+    if (message) message.textContent = 'Could not save: ' + err.message;
+  }
+});
 $('#apps').addEventListener('click', async e => {
   const groupToggle = e.target.closest('[data-app-group-toggle]');
   if (groupToggle) {
@@ -888,6 +933,10 @@ $('#apps').addEventListener('click', async e => {
   if (act) {
     if (await handleRowAction(act, id)) return;
     const kind = act.dataset.act;
+    // The outcome dropdown is driven by its own 'change' listener below; a click on
+    // it must not fall through to the reload at the end, which would re-render the
+    // card out from under the open menu.
+    if (kind === 'outcome') return;
     if (kind === 'status') {
       const r = await api('/api/applications/status', { job_id: id, status: act.dataset.status, note: el.querySelector('[data-note]')?.value || '' });
       if (r.error) { alert(r.error); return; }

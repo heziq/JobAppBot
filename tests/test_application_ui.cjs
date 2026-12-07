@@ -16,7 +16,10 @@ function frontend() {
   const context = vm.createContext({
     $, tab: 'jobs', document: {activeElement: null},
     esc: value => String(value ?? ''), fmt: value => value || '', badge: value => value,
-    rowActions: () => '', reviewBadges: () => '', STATUS_LABEL: {},
+    rowActions: () => '', reviewBadges: () => '',
+    STATUS_LABEL: {submitted: 'submitted', oa: 'online assessment', interview: 'interview',
+                   offer: 'offer', rejected: 'rejected'},
+    OUTCOME_STATUSES: ['submitted', 'oa', 'interview', 'offer', 'rejected'],
     setTimeout: () => 1, clearTimeout() {},
     api: async () => context.records,
   });
@@ -230,4 +233,62 @@ test('a failed answer save retains every input and permits retry', async () => {
   assert.match(q.message.textContent, /Could not save: offline/);
   assert.ok(q.buttons.every(b => !b.disabled));
   assert.equal(ui.run('savingAnswers.size'), 0);
+});
+
+// ---- recording what you heard back -------------------------------------------
+// The Jobs tab has one button that cycles submitted -> rejected -> not submitted.
+// That is fine for "I sent this"; it cannot express a rejection that arrives after
+// an online assessment, so the Applications tab gets a dropdown of the stages.
+test('the outcome dropdown offers every post-submission stage with the current one selected', async () => {
+  const ui = frontend();
+  ui.context.records = [{...application('oa', 'vast'), events: []}];
+  await ui.run('loadApps()');
+  ui.run('appGroupChoices.set("oa", true); expandedApps.add("vast"); renderApps()');
+  const html = ui.$('#apps').innerHTML;
+  assert.match(html, /<select data-act="outcome"/);
+  for (const stage of ['submitted', 'oa', 'interview', 'offer', 'rejected']) {
+    assert.ok(html.includes(`value="${stage}"`), stage);
+  }
+  assert.match(html, /<option value="oa" selected>online assessment<\/option>/);
+});
+
+test('an application in a status the dropdown cannot express keeps it as the selected entry', async () => {
+  // A `failed` attempt still needs the menu -- she may have finished it by hand --
+  // but selecting nothing must not silently read as "submitted".
+  const ui = frontend();
+  ui.context.records = [{...application('failed', 'f'), events: []}];
+  await ui.run('loadApps()');
+  ui.run('appGroupChoices.set("failed", true); expandedApps.add("f"); renderApps()');
+  assert.match(ui.$('#apps').innerHTML, /<option value="" selected>/);
+});
+
+test('a running attempt has no outcome dropdown', async () => {
+  const ui = frontend();
+  ui.context.records = [{...application('running', 'r'), events: []}];
+  await ui.run('loadApps()');
+  ui.run('expandedApps.add("r"); renderApps()');   // 'running' lives in the always-open Active group
+  assert.ok(!ui.$('#apps').innerHTML.includes('data-act="outcome"'));
+});
+
+test('the history reads oldest first and says which rows were reconstructed', async () => {
+  const ui = frontend();
+  ui.context.records = [{...application('rejected', 'vast'), events: [
+    {to_status: 'submitted', from_status: null, at: '2026-12-01T06:55:35Z', source: 'backfill', note: null},
+    {to_status: 'rejected', from_status: 'submitted', at: '2026-12-02T07:22:48Z', source: 'you',
+     note: 'Rejection email received.'}]}];
+  await ui.run('loadApps()');
+  ui.run('appGroupChoices.set("rejected", true); expandedApps.add("vast"); renderApps()');
+  const html = ui.$('#apps').innerHTML;
+  const first = html.indexOf('2026-12-01'), second = html.indexOf('2026-12-02');
+  assert.ok(first > 0 && first < second, 'oldest first');
+  assert.match(html, /reconstructed from the old record/);
+  assert.match(html, /Rejection email received\./);
+});
+
+test('an application with no recorded history shows no empty timeline', async () => {
+  const ui = frontend();
+  ui.context.records = [{...application('rejected', 'dateless'), events: []}];
+  await ui.run('loadApps()');
+  ui.run('appGroupChoices.set("rejected", true); expandedApps.add("dateless"); renderApps()');
+  assert.ok(!ui.$('#apps').innerHTML.includes('class="timeline"'));
 });

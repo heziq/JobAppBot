@@ -248,7 +248,7 @@ def stop_application(store: Store, job_id: str, status: str = "failed", summary:
         raise ValueError("Unknown application")
     if app["status"] not in ACTIVE_STATUSES:
         raise ValueError("Only a queued or running application can be stopped.")
-    store.update_application(job_id, status=status, summary=summary)
+    store.update_application(job_id, source="engine", status=status, summary=summary)
     if app.get("log_path") and Path(app["log_path"]).parent.exists():
         with Path(app["log_path"]).open("a") as log:
             log.write(f"[stopped] {time.strftime('%Y-%m-%d %H:%M:%S')} {summary}\n")
@@ -308,11 +308,11 @@ def run_application(store: Store, app: dict[str, Any]) -> dict[str, Any]:
     claude = find_claude()
     work_dir = work_directory(job_id)
     log_path = work_dir / "log.txt"
-    store.update_application(job_id, status="running", log_path=str(log_path))
+    store.update_application(job_id, source="engine", status="running", log_path=str(log_path))
     store.bump_attempts(job_id)
 
     if not claude:
-        store.update_application(job_id, status="failed", summary="claude binary not found (set JOBFILTER_CLAUDE)")
+        store.update_application(job_id, source="engine", status="failed", summary="claude binary not found (set JOBFILTER_CLAUDE)")
         return {"status": "failed"}
 
     answered = store.questions(job_id=job_id, status="answered")
@@ -403,7 +403,7 @@ def run_application(store: Store, app: dict[str, Any]) -> dict[str, Any]:
     if status == "needs_cover_letter":
         status, summary = ("failed", "Stopped for a cover letter again after being given an answer. " + summary) if letter_given \
             else ("queued", COVER_LETTER_SUMMARY)
-    store.update_application(job_id, status=status, summary=summary, page_url=out.get("page_url", app.get("page_url")),
+    store.update_application(job_id, source="engine", status=status, summary=summary, page_url=out.get("page_url", app.get("page_url")),
                              screenshot=screenshot, session_id=session_id, result=out or result_evt)
     store.conn.commit()
     if status == "queued":   # write the letter and continue at once, while the tab is still on that field
@@ -434,7 +434,7 @@ def requeue_if_answered(store: Store, job_id: str) -> bool:
         return False
     if store.questions(job_id=job_id, status="open"):
         return False
-    store.update_application(job_id, status="queued")
+    store.update_application(job_id, source="engine", status="queued")
     return True
 
 
@@ -461,7 +461,7 @@ class ApplyWorker(threading.Thread):
                     if result["status"] == "queued":
                         self.stop_flag.wait(self.poll)
                 except Exception as e:  # never kill the worker
-                    store.update_application(app["job_id"], status="failed", summary=f"engine error: {e}")
+                    store.update_application(app["job_id"], source="engine", status="failed", summary=f"engine error: {e}")
                 finally:
                     self.current_job = None
         finally:

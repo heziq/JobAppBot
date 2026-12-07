@@ -89,9 +89,9 @@ APPLICANT AND JOB DATA:
             if saved["status"] == "needs_cover_letter":
                 if letter["status"] != "pending":   # it was already told about the letter
                     summary = "Stopped for a cover letter again after being given an answer. " + saved["summary"]
-                    store.update_application(app["job_id"], status="failed", summary=summary)
+                    store.update_application(app["job_id"], source="engine", status="failed", summary=summary)
                     return {"job_id": app["job_id"], "status": "failed", "summary": summary}
-                store.update_application(app["job_id"], status="queued", summary=COVER_LETTER_SUMMARY)
+                store.update_application(app["job_id"], source="engine", status="queued", summary=COVER_LETTER_SUMMARY)
                 continue_with_letter = True
             else:
                 return saved
@@ -101,7 +101,7 @@ APPLICANT AND JOB DATA:
         except Exception as e:
             log(f"Failed: {e}")
             if not cancelled():
-                store.update_application(app["job_id"], status="failed", summary=str(e)[:1000])
+                store.update_application(app["job_id"], source="engine", status="failed", summary=str(e)[:1000])
             return {"status": "failed", "summary": str(e)[:1000]}
     # Write the letter and continue at once, while the tab is still on the cover letter field.
     current = store.get_application(app["job_id"]) if continue_with_letter else None

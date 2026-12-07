@@ -45,7 +45,9 @@
       <option value="updated">Recently updated</option>
       <option value="attention">Needs attention first</option>
       <option value="company">Company · A–Z</option>
-    </select></label><label class="chk"><input type="checkbox" id="unfinishedOnly"> Unfinished only</label></div>
+    </select></label><label class="chk"><input type="checkbox" id="unfinishedOnly"> Unfinished only</label>
+      <a class="btn" id="exportApps" href="/api/applications/export?format=xlsx" download title="Download the whole ledger as an Excel workbook: one sheet for everything plus one per status.">Export .xlsx</a>
+      <a class="btn" id="exportAppsCsv" href="/api/applications/export?format=csv" download title="The same rows as a flat CSV, for Sheets or Notion.">.csv</a></div>
     <div id="engine" class="provider-summary"></div>
     <div id="apps"></div>
   </section>

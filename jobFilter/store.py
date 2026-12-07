@@ -56,6 +56,16 @@ CREATE TABLE IF NOT EXISTS applications (
     submitted_at_estimated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS applications_status ON applications(status);
+CREATE TABLE IF NOT EXISTS application_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id      TEXT NOT NULL REFERENCES jobs(id),
+    from_status TEXT,                     -- NULL for the first event of an application
+    to_status   TEXT NOT NULL,
+    note        TEXT,
+    source      TEXT NOT NULL DEFAULT 'you',   -- you | engine | import | backfill
+    at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS application_events_job ON application_events(job_id, at);
 CREATE TABLE IF NOT EXISTS questions (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id      TEXT NOT NULL,
@@ -112,13 +122,22 @@ def _iso() -> str:
 NORM_KEY_VERSION = 5  # Greenhouse variants; preserve full Workday year-prefixed requisitions.
 
 APP_STATUSES = ("queued", "running", "review_ready", "needs_answer", "needs_cover_letter", "needs_login", "captcha",
-                "already_applied", "unavailable", "failed", "submitted", "rejected", "skipped")
+                "already_applied", "unavailable", "failed", "submitted", "oa", "interview", "offer",
+                "rejected", "skipped")
 ACTIVE_STATUSES = ("queued", "running")
 # Statuses that mean the job is no longer waiting on you, so Pending is cleared.
-SETTLED_STATUSES = ("queued", "running", "submitted", "rejected", "already_applied", "unavailable")
-# Already-submitted states: `rejected` is an outcome after submitting, not an
-# un-submit, so moving between these must not change the submission date.
-SUBMITTED_STATUSES = ("submitted", "rejected")
+SETTLED_STATUSES = ("queued", "running", "submitted", "oa", "interview", "offer", "rejected",
+                    "already_applied", "unavailable")
+# Already-submitted states: everything that can only happen after an application
+# went out. `rejected` is an outcome, not an un-submit, and neither is an
+# assessment, an interview or an offer -- so moving between these must never
+# rewrite the submission date, which is what the ledger is ordered by.
+SUBMITTED_STATUSES = ("submitted", "oa", "interview", "offer", "rejected")
+# The outcome statuses you set by hand after submitting, in pipeline order. The
+# engine never produces these: it stops at `submitted`, and what happens after
+# that only arrives by email.
+OUTCOME_STATUSES = ("submitted", "oa", "interview", "offer", "rejected")
+
 
 
 class Store:
@@ -177,6 +196,8 @@ class Store:
                 self.conn.execute("ALTER TABLE applications ADD COLUMN submitted_at_estimated INTEGER NOT NULL DEFAULT 0")
                 # Older releases tracked only the last update, not the actual submission.
                 self.conn.execute("UPDATE applications SET submitted_at=updated_at, submitted_at_estimated=1 WHERE status='submitted'")
+
+        self._backfill_application_events()
 
         # Retire manual Codex claims without starting work in a different browser.
         # Results, artifacts, answers and completed statuses remain intact.
@@ -421,6 +442,84 @@ class Store:
             result["engine"] = max(latest, key=lambda r: (r["created_at"], r["rowid"]))["engine"]
         return result
 
+    def _backfill_application_events(self) -> None:
+        """Give applications that predate the events table a starting timeline.
+
+        Without this the feature reads as broken for the first 280 records: every
+        one of them would show an empty timeline next to a status it plainly reached
+        somehow. The rows are marked `source='backfill'` because they are
+        reconstructed from two columns, not observed -- a record that is now
+        `rejected` gets a submission event dated `submitted_at` and a rejection
+        dated `updated_at`, which is the most the old schema can support.
+        """
+        rows = self.conn.execute(
+            "SELECT job_id, status, submitted_at, updated_at, created_at FROM applications a "
+            "WHERE NOT EXISTS (SELECT 1 FROM application_events e WHERE e.job_id = a.job_id)").fetchall()
+        if not rows:
+            return
+        with self.conn:
+            for r in rows:
+                status, submitted_at = r["status"], r["submitted_at"]
+                fallback = r["updated_at"] or r["created_at"]
+                # A handful of imported records carry no date at all (the old ledger
+                # listed a rejection with no application date). Dating their event
+                # "now" would invent a day they were rejected, which is worse than
+                # an empty timeline next to an honest status.
+                if not (submitted_at or fallback):
+                    continue
+                if status in SUBMITTED_STATUSES and submitted_at:
+                    self.log_application_event(r["job_id"], "submitted", None, None, "backfill", submitted_at)
+                    if status != "submitted":
+                        self.log_application_event(r["job_id"], status, "submitted", None, "backfill", fallback)
+                else:
+                    self.log_application_event(r["job_id"], status, None, None, "backfill", fallback)
+
+    # ----- application events ----------------------------------------------
+    # `applications` keeps only the latest status, so until this existed the ledger
+    # could say "rejected, updated Dec 2" and nothing else: the day it was sent, the
+    # day the assessment arrived and the day it died were all the same column,
+    # overwritten in place. Every status change now also appends a row here, which is
+    # what makes a timeline -- and what makes "how long until I hear back" answerable.
+    def log_application_event(self, job_id: str, to_status: str, from_status: Optional[str] = None,
+                              note: Optional[str] = None, source: str = "you",
+                              at: Optional[str] = None) -> None:
+        self.conn.execute(
+            "INSERT INTO application_events (job_id, from_status, to_status, note, source, at) VALUES (?,?,?,?,?,?)",
+            (job_id, from_status, to_status, (note or "").strip() or None, source, at or _iso()))
+
+    def _log_if_changed(self, job_id: str, current: Optional[dict[str, Any]], to_status: Optional[str],
+                        note: Optional[str] = None, source: str = "you") -> None:
+        """Append an event only when the status actually moved.
+
+        Re-saving a note, or an engine writing the same status twice, is not a
+        pipeline event; recording it would bury the three that matter.
+        """
+        if not to_status:
+            return
+        from_status = current["status"] if current else None
+        if from_status == to_status:
+            return
+        self.log_application_event(job_id, to_status, from_status, note, source)
+
+    def application_events(self, job_id: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM application_events WHERE job_id = ? ORDER BY at, id", (job_id,)).fetchall()]
+
+    def application_event_map(self, job_ids: Optional[list[str]] = None) -> dict[str, list[dict[str, Any]]]:
+        """Every application's timeline in one query, for the list view and the export."""
+        sql = "SELECT * FROM application_events"
+        params: list[Any] = []
+        if job_ids is not None:
+            if not job_ids:
+                return {}
+            sql += f" WHERE job_id IN ({','.join('?' for _ in job_ids)})"
+            params = list(job_ids)
+        sql += " ORDER BY at, id"
+        out: dict[str, list[dict[str, Any]]] = {}
+        for r in self.conn.execute(sql, params).fetchall():
+            out.setdefault(r["job_id"], []).append(dict(r))
+        return out
+
     def queue_application(self, job_id: str, engine: str = CLAUDE, settings: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         validate_engine(engine)
         existing = self.get_application(job_id)
@@ -440,6 +539,8 @@ class Store:
                VALUES (?, 'queued', ?, ?, ?, ?)
                ON CONFLICT(job_id) DO UPDATE SET status='queued', engine=excluded.engine, updated_at=excluded.updated_at""",
             (job_id, engine, now, now, json.dumps(chosen) if chosen else None))
+        # Queuing is your click ("Prepare application"); what the worker does to it afterwards is the engine's.
+        self._log_if_changed(job_id, existing, "queued")
         self._clear_pending(job_id)
         self.conn.commit()
         return self.get_application(job_id)
@@ -461,6 +562,7 @@ class Store:
                    submitted_at=COALESCE(applications.submitted_at, excluded.submitted_at),
                    note=COALESCE(excluded.note, applications.note)""",
                 (job_id, now, now, now, note))
+            self._log_if_changed(job_id, current, "submitted", note)
             self._clear_pending(job_id)
             self.conn.execute("UPDATE questions SET status='superseded' WHERE job_id=? AND status='open'", (job_id,))
         return self.get_application(job_id)
@@ -481,6 +583,7 @@ class Store:
                    ON CONFLICT(job_id) DO UPDATE SET status='unavailable', updated_at=excluded.updated_at,
                    summary=excluded.summary, note=COALESCE(excluded.note, applications.note)""",
                 (job_id, now, now, note))
+            self._log_if_changed(job_id, current, "unavailable", note)
             self._clear_pending(job_id)
             self.conn.execute("UPDATE questions SET status='superseded' WHERE job_id=? AND status='open'", (job_id,))
         return self.get_application(job_id)
@@ -500,21 +603,34 @@ class Store:
         """Forget an application and its questions. The job itself stays."""
         with self.conn:
             self.conn.execute("DELETE FROM questions WHERE job_id=?", (job_id,))
+            self.conn.execute("DELETE FROM application_events WHERE job_id=?", (job_id,))
             return self.conn.execute("DELETE FROM applications WHERE job_id=?", (job_id,)).rowcount > 0
 
-    def update_application(self, job_id: str, **fields: Any) -> None:
+    def update_application(self, job_id: str, source: str = "you", **fields: Any) -> None:
+        """Change an application's columns, appending an event when the status moves.
+
+        `source` says who moved it ("you" from the UI, "engine" from a worker) and is
+        only used for the event row; it is never a column.
+        """
         if "status" in fields and fields["status"] not in APP_STATUSES:
             raise ValueError(f"bad status {fields['status']}")
         if "result" in fields:
             fields["result_json"] = json.dumps(fields.pop("result"))
         fields["updated_at"] = _iso()
+        current = self.get_application(job_id) if "status" in fields else None
         if fields.get("status") == "submitted":
-            current = self.get_application(job_id)
             # Re-submitting after the attempt reopened refreshes the date, but
             # coming back from `rejected` keeps the original submission date.
             if current and current["status"] not in SUBMITTED_STATUSES:
                 fields["submitted_at"] = fields["updated_at"]
                 fields["submitted_at_estimated"] = 0
+        elif fields.get("status") in SUBMITTED_STATUSES and current and not current.get("submitted_at"):
+            # An outcome recorded on a row that never had a submission date -- an
+            # imported record, or a rejection entered before the submission was --
+            # still needs one, or the ledger sorts it to the bottom with the queue.
+            fields["submitted_at"] = current.get("updated_at") or fields["updated_at"]
+            fields["submitted_at_estimated"] = 1
+        self._log_if_changed(job_id, current, fields.get("status"), fields.get("note"), source)
         cols = ", ".join(f"{k} = ?" for k in fields)
         self.conn.execute(f"UPDATE applications SET {cols} WHERE job_id = ?", (*fields.values(), job_id))
         if fields.get("status") in SETTLED_STATUSES:
