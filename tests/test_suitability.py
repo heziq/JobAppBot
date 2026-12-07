@@ -55,6 +55,42 @@ class SuitabilityTests(unittest.TestCase):
         row = {**self.row(statement='sponsors'), 'job': {'visa_sponsorship': False}}
         self.assertEqual(assess(row)['state'], 'suitable')
 
+    def test_one_year_minimum_is_needs_review_not_suitable(self):
+        """2026-12-07: Skydio "Autonomy Software Engineer" asks for "1+ years of
+        production code for autonomous robots". It passes max_min_yoe=1 and the
+        screening calls it new-grad fit, but it should not read as a clear yes."""
+        row = {**self.row(), 'job': {'min_yoe': 1}}
+        review = assess(row)
+        self.assertEqual(review['state'], 'needs_review')
+        self.assertIn('1 year', review['reasons'][0])
+        self.assertEqual(review['tags']['new_grad'], 'yes')   # the tag itself is unchanged
+        for yoe in (None, 0):
+            with self.subTest(min_yoe=yoe):
+                self.assertEqual(assess({**self.row(), 'job': {'min_yoe': yoe}})['state'], 'suitable')
+
+    def test_experience_ceiling_follows_the_title_tier_like_the_scan_rule(self):
+        """A "New Grad" title may ask for up to max_min_yoe_titled_new_grad: the
+        scan lets those in, so suitability must not then reject them for it."""
+        rules = {'max_min_yoe': 1, 'max_min_yoe_titled_new_grad': 3}
+        def state(title, yoe):
+            return assess({**self.row(), 'job': {'title': title, 'min_yoe': yoe}}, rules=rules)
+        self.assertEqual(state('Software Engineer, New Grad 2027', 1)['state'], 'suitable')
+        two = state('Software Engineer, New Grad 2027', 2)
+        self.assertEqual(two['state'], 'needs_review')
+        self.assertIn('2 years', two['reasons'][0])
+        self.assertEqual(state('Software Engineer, New Grad 2027', 4)['state'], 'not_suitable')
+        self.assertEqual(state('Software Engineer', 2)['state'], 'not_suitable')
+        self.assertEqual(state('Software Engineer', 1)['state'], 'needs_review')
+        # Unscreened: the automatic new-grad tag uses the same ceiling.
+        unscreened = assess({'job': {'title': 'New Grad Software Engineer', 'min_yoe': 2}}, rules=rules)
+        self.assertEqual(unscreened['auto_tags']['new_grad'], 'yes')
+
+    def test_tagging_new_grad_by_hand_settles_a_one_year_minimum(self):
+        row = {**self.row(), 'job': {'min_yoe': 1}, 'review_overrides': {'tags': {'new_grad': 'yes'}}}
+        self.assertEqual(assess(row)['state'], 'suitable')
+        row['review_overrides'] = {'tags': {'new_grad': 'no'}}
+        self.assertEqual(assess(row)['state'], 'not_suitable')
+
     def test_overrides_and_reset_are_state_transitions(self):
         row = self.row(statement='no_sponsorship')
         self.assertEqual(assess(row)['state'], 'not_suitable')

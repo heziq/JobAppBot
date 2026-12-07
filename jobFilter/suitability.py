@@ -1,6 +1,10 @@
 """Deterministic suitability states, with durable user overrides above AI evidence."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from typing import Optional
+
 STATES = ("suitable", "not_suitable", "needs_review")
 
 # `filter_reason` marks a row the search rules rejected, but it is also used to
@@ -14,6 +18,29 @@ TAG_VALUES = {
     "sponsorship": ("supported", "not_supported", "likely", "unlikely", "unknown"),
     "citizenship": ("yes", "no", "unknown"),
 }
+
+
+# The experience ceilings come from the same rules the scan applies, so a job
+# the rules let into the list is never then rejected here for the same number.
+_CONFIG = Path(__file__).resolve().parent.parent / "setup" / "search.json"
+_DEFAULT_EXPERIENCE_RULES = {"max_min_yoe": 1, "max_min_yoe_titled_new_grad": 3}
+_rules_cache: tuple[Optional[float], dict] = (None, _DEFAULT_EXPERIENCE_RULES)
+
+
+def experience_rules() -> dict:
+    """`max_min_yoe` and its new-grad-title tier from setup/search.json, re-read when it changes."""
+    global _rules_cache
+    try:
+        mtime = _CONFIG.stat().st_mtime
+    except OSError:
+        return _DEFAULT_EXPERIENCE_RULES
+    if _rules_cache[0] != mtime:
+        try:
+            rules = json.loads(_CONFIG.read_text()).get("rules") or {}
+        except (OSError, ValueError):
+            rules = {}
+        _rules_cache = (mtime, {k: rules.get(k, v) for k, v in _DEFAULT_EXPERIENCE_RULES.items()})
+    return _rules_cache[1]
 
 
 def validate_changes(changes: dict) -> None:
@@ -66,23 +93,33 @@ def _sponsorship(job: dict, screen: dict, ok: bool) -> str:
     return "likely" if job.get("visa_sponsorship") is True else "unknown"
 
 
-def assess(row: dict) -> dict:
+def assess(row: dict, rules: Optional[dict] = None) -> dict:
     """Recompute on every read: manual conclusion > edited tags > source evidence.
 
     Any blocker -> not_suitable. All required positive signals -> suitable.
     Incomplete/conflicting evidence -> needs_review. Clearing an override returns
     to the current automatic state, not a stale saved AI conclusion.
+
+    `rules` supplies the experience ceilings (default: setup/search.json). A stated
+    minimum above the one for this title is a blocker -- the same two tiers as the
+    scan's rule, so a "New Grad" title may ask for up to `max_min_yoe_titled_new_grad`.
+    A nonzero minimum at or under it is not a clear yes either, see below.
     """
+    from jobFilter.filters import experience_limit
+    from jobFilter.scoring import titled_early_career
     job, screen = row["job"], row.get("screening") or {}
     ok = screen.get("status") == "ok"
     yoe = job.get("min_yoe")
+    title = job.get("title") or ""
+    limit = experience_limit(title, rules if rules is not None else experience_rules())
+    over_limit = yoe is not None and limit is not None and yoe > limit
     ng = screen.get("new_grad_fit") if ok else None
-    if yoe is not None and yoe > 1:
+    if over_limit:
         ng = False  # A stated experience minimum beats an optimistic AI label.
     citizenship = screen.get("requires_citizenship") if ok else None
     auto_tags = {
         "new_grad": ("yes" if ng else "no") if ng is not None else
-                    ("yes" if yoe <= 1 else "no") if yoe is not None else "unknown",
+                    ("no" if over_limit else "yes") if yoe is not None else "unknown",
         "sponsorship": _sponsorship(job, screen, ok),
         "citizenship": ("yes" if citizenship else "no") if citizenship is not None else
                        "yes" if job.get("security_clearance") not in (None, "", "None") else "unknown",
@@ -107,7 +144,19 @@ def assess(row: dict) -> dict:
     if blockers:
         automatic, reasons = "not_suitable", blockers
     elif tags["new_grad"] == "yes" and tags["sponsorship"] in ("supported", "likely") and tags["citizenship"] == "no":
-        automatic, reasons = "suitable", ["New-grad fit, likely sponsorship, and no citizenship/clearance restriction indicated"]
+        asks_experience = yoe is not None and yoe > 0 and (yoe > 1 or not titled_early_career(title))
+        if asks_experience and "new_grad" not in saved.get("tags", {}):
+            # Within the ceiling, so not a blocker, but not a clear yes either:
+            # whether internships count as that year is the employer's call -- e.g.
+            # Skydio's "1+ years of production code for autonomous robots", or a
+            # "New Grad" title asking for 2. A new-grad title asking for 1 is the
+            # normal floor and stays Suitable. Setting the new-grad tag by hand
+            # settles it either way.
+            years = f"{yoe:g} year" + ("" if yoe == 1 else "s")
+            automatic, reasons = "needs_review", [
+                f"Asks for {years} of experience: check whether internships or research count"]
+        else:
+            automatic, reasons = "suitable", ["New-grad fit, likely sponsorship, and no citizenship/clearance restriction indicated"]
     else:
         automatic, reasons = "needs_review", ["Suitability is uncertain; no clear blocker found"]
     override = saved.get("conclusion")
