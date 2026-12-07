@@ -123,7 +123,8 @@ def _epoch_millis(value: Any) -> tuple[Optional[str], Optional[int]]:
 
 def parse_board(payload: Any, slug: str, company: Optional[str] = None,
                 max_age_days: Optional[float] = None, now: Optional[datetime] = None,
-                assume_us_for_remote: bool = True) -> list[Job]:
+                assume_us_for_remote: bool = True,
+                default_countries: Optional[list[str]] = None) -> list[Job]:
     """Map one board response to Jobs. Separated from fetching so it is testable."""
     from jobFilter.sources import _job, guess_countries
 
@@ -167,6 +168,14 @@ def parse_board(payload: Any, slug: str, company: Optional[str] = None,
             # office (career-ops measured Stripe's at 29.2 MB), so the posting is
             # treated the way the Simplify source treats its remote rows instead.
             countries = guess_countries(raw_location or "remote", assume_us_for_remote=assume_us_for_remote)
+        if not countries and default_countries and (work_model_only or not places):
+            # The registry file this board came from is US-only, so a posting
+            # that names no place at all ("", "Hybrid", "Field") is far more
+            # likely to be in the US than to be unfilterable. A posting that
+            # DOES name a place the country guesser does not know ("Montevideo")
+            # is left unknown on purpose: defaulting those to US kept a job in
+            # Uruguay in a 300-board sample.
+            countries = list(default_countries)
 
         jobs.append(_job(
             "greenhouse",
@@ -206,26 +215,44 @@ def fetch_board(slug: str, timeout: int = 60) -> Any:
     return r.json()
 
 
-def fetch_greenhouse(cfg: dict[str, Any], log: Callable[[str], None] = lambda s: None) -> list[Job]:
-    """Every enabled board in `cfg["boards"]`. One broken board does not stop the rest."""
+def fetch_greenhouse(cfg: dict[str, Any], log: Callable[[str], None] = lambda s: None,
+                     state: Optional["board_registry.RotationState"] = None) -> list[Job]:
+    """The pinned boards plus this run's slice of the registry, fetched in parallel.
+
+    One broken board does not stop the rest, and a board that keeps failing is recorded
+    so the rotation drops it. Per-board lines are only logged for boards that returned
+    something: at registry scale the log is otherwise thousands of zeros.
+    """
+    from jobFilter import board_registry
+
     max_age_days = cfg.get("max_age_days")
-    jobs: list[Job] = []
-    entries = [e for e in (cfg.get("boards") or [])
-               if not (isinstance(e, dict) and e.get("enabled") is False)]
-    for index, entry in enumerate(entries):
-        name = entry.get("name") if isinstance(entry, dict) else None
+    default_countries = [cfg["default_country"]] if cfg.get("default_country") else None
+    planned = board_registry.plan(cfg, "greenhouse", state, log=log)
+
+    def one(item: dict[str, Any]) -> list[Job]:
+        name = item.get("name")
         try:
-            slug = board_slug(entry)
+            slug = board_slug(item["entry"])
         except ValueError as e:
-            log(f"    greenhouse: skipped {name or entry!r}: {e}")
-            continue
-        if index:
-            time.sleep(REQUEST_DELAY_S)
+            log(f"    greenhouse: skipped {name or item['entry']!r}: {e}")
+            return []
         try:
-            got = parse_board(fetch_board(slug), slug, company=name, max_age_days=max_age_days)
+            got = parse_board(fetch_board(slug), slug, company=name, max_age_days=max_age_days,
+                              default_countries=default_countries)
         except Exception as e:
+            if state:
+                state.record("greenhouse", slug, ok=False)
             log(f"    greenhouse/{slug}: FAILED {type(e).__name__}: {e}")
-            continue
+            return []
+        if state:
+            state.record("greenhouse", slug, ok=True)
+        if got or item.get("pinned"):
+            log(f"    greenhouse/{slug}: {len(got)} jobs")
+        return got
+
+    jobs: list[Job] = []
+    for got in board_registry.fetch_all(planned, one,
+                                        concurrency=int(cfg.get("concurrency", 6)),
+                                        rate_per_second=float(cfg.get("rate_per_second", 8))):
         jobs.extend(got)
-        log(f"    greenhouse/{slug}: {len(got)} jobs")
     return jobs

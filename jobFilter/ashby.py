@@ -208,33 +208,44 @@ def fetch_board(slug: str, timeout: int = REQUEST_TIMEOUT) -> Any:
 
 
 def fetch_ashby(cfg: dict[str, Any], log: Callable[[str], None] = lambda s: None,
-                descriptions: Optional[dict[str, str]] = None) -> list[Job]:
-    """Every enabled board in `cfg["boards"]`. One broken board does not stop the rest.
+                descriptions: Optional[dict[str, str]] = None,
+                state: Optional["board_registry.RotationState"] = None) -> list[Job]:
+    """The pinned boards plus this run's slice of the registry, fetched in parallel.
 
     `descriptions`, when given, is filled with {job id: posting body} so the
     caller can run the experience rule without fetching each body again.
     """
+    from jobFilter import board_registry
+
     max_age_days = cfg.get("max_age_days")
-    jobs: list[Job] = []
-    entries = [e for e in (cfg.get("boards") or [])
-               if not (isinstance(e, dict) and e.get("enabled") is False)]
-    for index, entry in enumerate(entries):
-        name = entry.get("name") if isinstance(entry, dict) else None
+    planned = board_registry.plan(cfg, "ashby", state, log=log)
+
+    def one(item: dict[str, Any]):
+        name = item.get("name")
         try:
-            slug = board_slug(entry)
+            slug = board_slug(item["entry"])
         except ValueError as e:
-            log(f"    ashby: skipped {name or entry!r}: {e}")
-            continue
-        if index:
-            time.sleep(REQUEST_DELAY_S)
+            log(f"    ashby: skipped {name or item['entry']!r}: {e}")
+            return []
         try:
             pairs = parse_board(fetch_board(slug), slug, company=name, max_age_days=max_age_days)
         except Exception as e:
+            if state:
+                state.record("ashby", slug, ok=False)
             log(f"    ashby/{slug}: FAILED {type(e).__name__}: {e}")
-            continue
+            return []
+        if state:
+            state.record("ashby", slug, ok=True)
+        if pairs or item.get("pinned"):
+            log(f"    ashby/{slug}: {len(pairs)} jobs")
+        return pairs
+
+    jobs: list[Job] = []
+    for pairs in board_registry.fetch_all(planned, one,
+                                          concurrency=int(cfg.get("concurrency", 6)),
+                                          rate_per_second=float(cfg.get("rate_per_second", 8))):
         for job, description in pairs:
             jobs.append(job)
             if descriptions is not None and description:
                 descriptions[job.id] = description
-        log(f"    ashby/{slug}: {len(pairs)} jobs")
     return jobs

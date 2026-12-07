@@ -43,14 +43,44 @@ DEFAULT_SOURCES: dict[str, Any] = {
     "speedyapply": {"enabled": True, "max_age_days": 3},
     # Off until `boards` is filled in: with no boards the source is a no-op, and
     # which employers to watch is a per-user choice, not a default.
-    "greenhouse": {"enabled": False, "boards": [], "max_age_days": 7},
-    "ashby": {"enabled": False, "boards": [], "max_age_days": 7},
+    "greenhouse": {"enabled": False, "boards": [], "max_age_days": 7,
+                   "registry": None, "registry_per_scan": 0, "concurrency": 6, "rate_per_second": 8},
+    "ashby": {"enabled": False, "boards": [], "max_age_days": 7,
+              "registry": None, "registry_per_scan": 800, "concurrency": 6, "rate_per_second": 6},
 }
 
 # ----- shared helpers ---------------------------------------------------------
 _US_STATES = {"AL","AK","AZ","AR","CA","CO","CT","DE","FL","GA","HI","ID","IL","IN","IA","KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ","NM","NY","NC","ND","OH","OK","OR","PA","RI","SC","SD","TN","TX","UT","VT","VA","WA","WV","WI","WY","DC"}
 _COUNTRY_WORDS = {"US": ("united states", "usa", "u.s.", "remote in usa"), "CA": ("canada",), "GB": ("united kingdom", "uk", "england", "london"),
                   "DE": ("germany",), "IN": ("india",), "IE": ("ireland",), "AU": ("australia",), "SG": ("singapore",), "NL": ("netherlands",), "FR": ("france",), "BE": ("belgium",)}
+
+
+# Written-out US places. Employer boards write "San Francisco, California" or
+# "Hybrid - New York City" where an aggregator writes "San Francisco, CA", and the
+# two-letter rule below saw neither: measured on the first full registry scan,
+# 3,971 postings were dropped as "country ?" for this reason alone, among them
+# "Software Engineer, Runtimes" and "Software Engineer, Vercel Agent" on pinned
+# boards. Only places that are unambiguous worldwide are listed -- no Cambridge,
+# no Birmingham, no Vienna (Virginia), no Ontario (California) -- and a named
+# foreign country still wins, because the country words are matched first.
+_US_STATE_NAMES = ("alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
+                   "delaware", "florida", "georgia", "hawaii", "idaho", "illinois", "indiana", "iowa",
+                   "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts", "michigan",
+                   "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada",
+                   "new hampshire", "new jersey", "new mexico", "new york", "north carolina",
+                   "north dakota", "ohio", "oklahoma", "oregon", "pennsylvania", "rhode island",
+                   "south carolina", "south dakota", "tennessee", "texas", "utah", "vermont",
+                   "virginia", "washington", "west virginia", "wisconsin", "wyoming",
+                   "district of columbia", "washington dc", "washington, d.c.")
+_US_CITIES = ("san francisco", "new york city", "nyc", "brooklyn", "los angeles", "san diego", "san jose",
+              "seattle", "bellevue", "redmond", "austin", "dallas", "houston", "chicago", "boston",
+              "cambridge, ma", "denver", "boulder", "atlanta", "miami", "philadelphia", "pittsburgh",
+              "minneapolis", "phoenix", "portland, or", "salt lake city", "las vegas", "nashville",
+              "charlotte", "raleigh", "durham", "detroit", "st. louis", "kansas city", "columbus, oh",
+              "mountain view", "palo alto", "menlo park", "sunnyvale", "santa clara", "cupertino",
+              "san mateo", "sunnyvale", "berkeley", "oakland", "pasadena", "santa monica", "irvine",
+              "bay area", "silicon valley", "arlington, va", "mclean", "bethesda", "ann arbor",
+              "madison, wi", "boise", "tampa", "orlando", "san antonio")
 
 
 def guess_countries(location: str, assume_us_for_remote: bool = False) -> list[str]:
@@ -60,6 +90,10 @@ def guess_countries(location: str, assume_us_for_remote: bool = False) -> list[s
         if any(w in loc for w in words):
             found.append(code)
     if not found and re.search(r",\s*(" + "|".join(_US_STATES) + r")\b", location or ""):
+        found.append("US")
+    if not found and any(re.search(r"\b" + re.escape(name) + r"\b", loc) for name in _US_STATE_NAMES):
+        found.append("US")
+    if not found and any(city in loc for city in _US_CITIES):
         found.append("US")
     if not found and assume_us_for_remote and "remote" in loc:
         found.append("US")
@@ -223,6 +257,10 @@ def fetch_all(cfg: dict[str, Any], search_state: Optional[dict[str, Any]] = None
     body, and re-reading one means re-downloading that whole board.
     """
     scfg = sources_config(cfg)
+    # Rotation cursors and the dead-board list, shared by the board sources and
+    # saved once at the end so a crashed scan does not skip a slice.
+    from jobFilter.board_registry import RotationState
+    rotation = RotationState(CACHE_DIR.parent / "board_rotation.json")
     jobs: list[Job] = []
     counts: dict[str, int] = {}
     errors: dict[str, str] = {}
@@ -232,8 +270,8 @@ def fetch_all(cfg: dict[str, Any], search_state: Optional[dict[str, Any]] = None
         "startupjobs": fetch_startupjobs,
         "applyguy": fetch_applyguy,
         "speedyapply": fetch_speedyapply,
-        "greenhouse": lambda c: fetch_greenhouse(c, log=log),
-        "ashby": lambda c: fetch_ashby(c, log=log, descriptions=descriptions),
+        "greenhouse": lambda c: fetch_greenhouse(c, log=log, state=rotation),
+        "ashby": lambda c: fetch_ashby(c, log=log, descriptions=descriptions, state=rotation),
     }
     for name, run in runners.items():
         c = scfg.get(name, {})
@@ -247,4 +285,5 @@ def fetch_all(cfg: dict[str, Any], search_state: Optional[dict[str, Any]] = None
         except Exception as e:  # one broken source must not kill the scan
             errors[name] = f"{type(e).__name__}: {e}"
             log(f"  {name}: FAILED {errors[name]}")
+    rotation.save()
     return jobs, counts, errors

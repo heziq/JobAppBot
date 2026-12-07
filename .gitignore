@@ -7,4 +7,6 @@ setup/*
 !setup/README.md
 !setup/search.template.json
 !setup/profile.template.json
+# vendored employer board registry (CC BY 4.0, see setup/boards/ATTRIBUTION.md)
+!setup/boards/
 .claude/
