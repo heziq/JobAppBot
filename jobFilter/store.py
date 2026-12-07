@@ -145,15 +145,34 @@ SUBMITTED_STATUSES = ("submitted", "oa", "interview", "offer", "rejected")
 OUTCOME_STATUSES = ("submitted", "oa", "interview", "offer", "rejected")
 
 
+# How long a write waits for another connection's lock before "database is locked".
+# sqlite's default is 5s, which 8 pre-screen workers plus the UI's polling outran.
+BUSY_TIMEOUT_S = 30
+
 
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, migrate: bool = True):
+        """Open the database.
+
+        `migrate=False` is for extra connections a background worker opens while the
+        server's own Store (which already created the schema and ran the migrations)
+        is alive. Opening with `migrate=True` writes on every open (the Codex-retire
+        UPDATE, the event backfill), so doing it once per job made parallel workers
+        fight over the write lock.
+        """
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn = sqlite3.connect(self.path, check_same_thread=False, timeout=BUSY_TIMEOUT_S)
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA)
-        self._migrate()
+        try:
+            # WAL lets readers and one writer run at once; the setting is stored in
+            # the file, so this only does work the first time.
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass    # another process holds it right now; rollback mode still works
+        if migrate:
+            self.conn.executescript(SCHEMA)
+            self._migrate()
 
     def close(self) -> None:
         self.conn.close()

@@ -232,23 +232,31 @@ def prescreen_batch(store: Store, rows: list[dict[str, Any]], concurrency: int =
                     rules: Optional[dict] = None) -> dict[str, Any]:
     """Pre-screen rows in parallel. Network-bound and free, so wider than screening.
 
-    Each worker opens its own Store: sqlite connections are not shared across
-    threads, the same way `screen.screen_batch` does it.
+    Each worker thread opens one Store of its own (sqlite connections are not
+    shared across threads) and keeps it for every row it handles. Opening one per
+    row, with the migrations each open ran, is what made workers lock each other out.
     """
     counts = {"blocked": 0, "clear": 0, "no_description": 0, "failed": 0}
     blocked: list[dict[str, Any]] = []
     lock = threading.Lock()
+    per_thread = threading.local()
+    opened: list[Store] = []
+
+    def connection() -> Store:
+        local = getattr(per_thread, "store", None)
+        if local is None:
+            local = per_thread.store = Store(store.path, migrate=False)
+            with lock:
+                opened.append(local)
+        return local
 
     def one(row: dict[str, Any]) -> None:
         if stop is not None and stop.is_set():
             return
-        local = Store(store.path)
         try:
-            result = prescreen_job(local, row, rules=rules)
-        except Exception as e:  # a dead link or an ATS that changed shape is not fatal
+            result = prescreen_job(connection(), row, rules=rules)
+        except Exception as e:  # a dead link, an ATS that changed shape or a busy database is not fatal
             result = {"outcome": "failed", "id": row["id"], "error": str(e)[:200]}
-        finally:
-            local.close()
         with lock:
             counts[result["outcome"]] += 1
             if result["outcome"] == "blocked":
@@ -256,8 +264,12 @@ def prescreen_batch(store: Store, rows: list[dict[str, Any]], concurrency: int =
             progress({"counts": dict(counts), "done": sum(counts.values()), "total": len(rows),
                       "last": f"{row['job'].get('company', '')}: {row['job'].get('title', '')}"})
 
-    with ThreadPoolExecutor(max_workers=max(1, int(concurrency))) as pool:
-        list(pool.map(one, rows))
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, int(concurrency))) as pool:
+            list(pool.map(one, rows))
+    finally:
+        for local in opened:
+            local.close()
     return {"counts": counts, "blocked": blocked, "total": len(rows)}
 
 

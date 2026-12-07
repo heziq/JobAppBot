@@ -310,7 +310,7 @@ def make_handler(store: Store, config_path: Path | None = None):
                     def _go(r=row):
                         local = None
                         try:
-                            local = Store(store.path)
+                            local = Store(store.path, migrate=False)
                             screen.screen_job(local, r, scfg)
                         except Exception as e:
                             if local:
@@ -354,7 +354,7 @@ def make_handler(store: Store, config_path: Path | None = None):
                     def _go_batch(batch=rows):
                         local = None
                         try:
-                            local = Store(store.path)
+                            local = Store(store.path, migrate=False)
                             screen.screen_batch(local, batch, scfg)
                         except Exception:
                             pass    # per-job failures are already saved by screen_batch

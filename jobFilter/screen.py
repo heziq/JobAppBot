@@ -284,7 +284,7 @@ def screen_batch(store: Store, rows: list[dict[str, Any]], cfg: dict[str, Any],
 
     def run_company(group: list[dict[str, Any]]) -> list[dict[str, Any]]:
         results = []
-        local = Store(store.path)
+        local = Store(store.path, migrate=False)
         try:
             for r in group:
                 if stopped.is_set():

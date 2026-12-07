@@ -159,6 +159,47 @@ class PrescreenJobTests(unittest.TestCase):
         self.assertEqual(failed["counts"]["failed"], 1)
 
 
+class PrescreenConcurrencyTests(unittest.TestCase):
+    """2026-12-06: "Pre-screen failed: database is locked". Every row opened a
+    fresh Store, and each open wrote (migrations), so 8 workers plus the
+    server's own connection outran sqlite's 5s lock wait and the whole batch died."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "jobs.db")
+        jobs = [_job("applyguy", id=f"j{i}", dedup_key=f"j{i}", title="Software Engineer I",
+                     company=f"Co{i}", apply_url=f"https://example.com/jobs/{i}",
+                     countries=["US"], category="Software Development") for i in range(60)]
+        self.store.upsert_many(jobs, "run-1")
+        self.rows = [self.store.get(f"j{i}") for i in range(60)]
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_eight_workers_finish_every_row_while_the_server_connection_reads(self):
+        opens = []
+        real_init = Store.__init__
+
+        def counting_init(store_self, path, migrate=True):
+            opens.append(migrate)
+            real_init(store_self, path, migrate=migrate)
+
+        with patch.object(Store, "__init__", counting_init), \
+             patch.object(prescreen, "fetch_description", return_value="U.S. citizenship is required."):
+            result = prescreen.prescreen_batch(self.store, self.rows, concurrency=8)
+        self.assertEqual(result["counts"], {"blocked": 60, "clear": 0, "no_description": 0, "failed": 0})
+        self.assertLessEqual(len(opens), 8, "one connection per worker thread, not one per row")
+        self.assertNotIn(True, opens, "workers must not rerun the migrations")
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM screenings").fetchone()[0], 60)
+        self.assertEqual(self.store.conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+
+    def test_a_connection_that_cannot_open_fails_its_rows_not_the_batch(self):
+        with patch.object(prescreen, "Store", side_effect=RuntimeError("database is locked")):
+            result = prescreen.prescreen_batch(self.store, self.rows[:3], concurrency=1)
+        self.assertEqual(result["counts"]["failed"], 3)
+
+
 class ExcludeCompaniesTests(unittest.TestCase):
     def rules(self):
         cfg = json.loads((ROOT / "setup" / "search.json").read_text())

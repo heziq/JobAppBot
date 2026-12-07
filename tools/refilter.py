@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sqlite3
 import sys
 from collections import Counter
@@ -117,7 +116,14 @@ def main() -> int:
     backup = args.db.with_name(args.db.name + f".bak-before-refilter-{stamp}")
     conn.rollback()
     conn.close()
-    shutil.copy2(args.db, backup)
+    # sqlite's own backup, not a file copy: in WAL mode recent writes can still be
+    # in jobs.db-wal, which copying jobs.db alone would leave out.
+    src, dst = sqlite3.connect(args.db), sqlite3.connect(backup)
+    try:
+        src.backup(dst)
+    finally:
+        src.close()
+        dst.close()
     print(f"\nbacked up to {backup.name}")
 
     conn = sqlite3.connect(args.db)
