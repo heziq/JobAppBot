@@ -4,6 +4,7 @@
 
 Jobs:          GET /api/dates, /api/jobs?since=24|date=YYYY-MM-DD, /api/job?id=, /api/runs
 Scanning:      GET/POST /api/scan (status / start with saved settings)
+Pre-screen:    GET/POST /api/prescreen (status / start; free, no model: reads postings and rejects stated bars)
 Screening:     POST /api/screen {job_id}, /api/screen-batch {job_ids} (background; /api/jobs rows carry `screening`)
 Applications:  GET /api/engine, /api/applications?status=, /api/application?id=, /api/log?id=&lines=,
                    /api/applications/export?format=xlsx|csv&status=
@@ -30,6 +31,31 @@ from jobFilter.store import ACTIVE_STATUSES, APP_STATUSES, Store
 from jobFilter import application_state, scans
 
 STATIC_DIR = Path(__file__).parent / "static"
+# Ceiling for one pre-screen run. It costs no money, only one HTTP request per
+# posting, so this is a politeness and runtime bound rather than a budget.
+PRESCREEN_LIMIT = 1000
+
+
+def _attach_scores(store: Store, rows: list[dict[str, Any]]) -> None:
+    """Add `ranking` to every row: points, the five parts, and a sentence each.
+
+    Computed on read rather than stored, so a new screening result, a rewritten
+    resume or a freshly read posting changes the order immediately and nothing has
+    to be reindexed.
+    """
+    from jobFilter import scoring
+    from jobFilter.duplicates import company_key
+    vocabularies = scoring.resume_vocabularies()
+    bodies = store.description_map([r["id"] for r in rows])
+    verdicts = store.company_verdicts()
+    for r in rows:
+        r["ranking"] = scoring.explain(
+            r, vocabularies=vocabularies, description=bodies.get(r["id"], ""),
+            company_verdict=verdicts.get(company_key(r["job"].get("company") or "")))
+        # The resume the posting's own text matches best, which is a better answer
+        # than the title-keyword rule when the body has been read.
+        if r["ranking"]["resume"] and bodies.get(r["id"]):
+            r["resume_auto"] = r["ranking"]["resume"]
 
 
 def make_handler(store: Store, config_path: Path | None = None):
@@ -37,6 +63,11 @@ def make_handler(store: Store, config_path: Path | None = None):
     scanner = scans.Controller(store.path, config_path)
     screening_jobs = set()
     screening_lock = threading.Lock()
+    # Free pre-screen (no model): one run at a time, progress read by polling.
+    prescan = {"running": False, "done": 0, "total": 0, "counts": {}, "blocked": [],
+               "message": "Read the postings of unscreened jobs and reject the ones whose text states a bar.",
+               "finished_at": None}
+    prescan_lock = threading.Lock()
     def screening_running(job_id):
         with screening_lock:
             return job_id in screening_jobs
@@ -84,7 +115,11 @@ def make_handler(store: Store, config_path: Path | None = None):
                     self._json(store.dates())
                 elif p == "/api/jobs":
                     since = q.get("since")
-                    rows = store.query(since_hours=float(since) if since else None, date=q.get("date"))
+                    # "top" ignores the date window: the point of the ranked view is the
+                    # best of everything still open, not the best of one day.
+                    top = q.get("top") == "1"
+                    rows = store.query() if top else store.query(
+                        since_hours=float(since) if since else None, date=q.get("date"))
                     if q.get("pending") == "1":
                         rows = [r for r in rows if r["review"]["pending"]]
                     apps = {a["job_id"]: a["status"] for a in store.list_applications()}
@@ -94,6 +129,15 @@ def make_handler(store: Store, config_path: Path | None = None):
                         r["screening_running"] = screening_running(r["id"])
                         r["duplicates"] = same.get(r["id"], [])
                         r["resume_auto"] = prof.job_resume(r["job"])[0]
+                    _attach_scores(store, rows)
+                    if top:
+                        # Sorting happens here, not in the browser: the view is a slice
+                        # of 822 jobs, so re-sorting the slice would rank the wrong set.
+                        key = {"eligible": "eligible", "match": "match"}.get(q.get("sort"), "score")
+                        rows = [r for r in rows if not r.get("filter_reason") and not r.get("app_status")]
+                        rows.sort(key=lambda r: (-(r["ranking"][key]), -(r["ranking"]["score"]),
+                                                 r["job"].get("company") or ""))
+                        rows = rows[:int(q.get("limit") or 150)]
                     self._json(rows)
                 elif p == "/api/job":
                     row = store.get(q.get("id", ""))
@@ -104,6 +148,11 @@ def make_handler(store: Store, config_path: Path | None = None):
                     self._json(store.runs())
                 elif p == "/api/scan":
                     self._json(scanner.status())
+                elif p == "/api/prescreen":
+                    with prescan_lock:
+                        state = dict(prescan)
+                    state["pending"] = len(store.unscreened(limit=PRESCREEN_LIMIT))
+                    self._json(state)
                 elif p == "/api/engine":
                     st = apply_engine.engine_status()
                     st["launch_settings"] = store.application_launch_defaults(st["settings"])
@@ -203,6 +252,48 @@ def make_handler(store: Store, config_path: Path | None = None):
             try:
                 if p == "/api/scan":
                     self._json(scanner.start())
+                elif p == "/api/prescreen":
+                    # Scope is fixed: jobs that passed the search rules and
+                    # have no screening yet -- the same set the paid screening
+                    # would work through, read for free first.
+                    from jobFilter import prescreen as pre
+                    with prescan_lock:
+                        if prescan["running"]:
+                            return self._json({**prescan, "started": False})
+                        rows = store.unscreened(limit=PRESCREEN_LIMIT)
+                        if not rows:
+                            prescan.update(message="Nothing to pre-screen: every job that passed the rules is screened.",
+                                           done=0, total=0, counts={}, blocked=[])
+                            return self._json({**prescan, "started": False})
+                        prescan.update(running=True, done=0, total=len(rows), counts={}, blocked=[],
+                                       finished_at=None, message=f"Reading {len(rows)} postings…")
+                    def _go_prescreen(batch=rows):
+                        local = None
+                        try:
+                            local = Store(store.path, migrate=False)
+                            rules = json.loads(config_path.read_text()).get("rules", {})
+                            def report(state):
+                                with prescan_lock:
+                                    prescan.update(done=state["done"], total=state["total"], counts=state["counts"],
+                                                   message=f"Read {state['done']}/{state['total']} · {state['last'][:60]}")
+                            result = pre.prescreen_batch(local, batch, progress=report, rules=rules)
+                            c = result["counts"]
+                            message = (f"Pre-screen complete · {c['blocked']} rejected from the posting text · "
+                                       f"{c['clear']} need screening · {c['no_description']} unreadable"
+                                       + (f" · {c['failed']} failed" if c["failed"] else ""))
+                            with prescan_lock:
+                                prescan.update(counts=c, blocked=result["blocked"], message=message)
+                        except Exception as e:
+                            with prescan_lock:
+                                prescan.update(message=f"Pre-screen failed: {e}"[:300])
+                        finally:
+                            if local:
+                                local.close()
+                            with prescan_lock:
+                                prescan.update(running=False, finished_at=scans.now())
+                    threading.Thread(target=_go_prescreen, daemon=True).start()
+                    with prescan_lock:
+                        self._json({**prescan, "started": True})
                 elif p == "/api/jobs/review":
                     self._json(store.save_job_review(b.get("job_id", ""), {k: v for k, v in b.items() if k != "job_id"}))
                 elif p == "/api/screen":

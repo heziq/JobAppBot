@@ -38,6 +38,34 @@ def validate_changes(changes: dict) -> None:
             raise ValueError("Use up to 20 tags, each 1–50 characters")
 
 
+def _sponsorship(job: dict, screen: dict, ok: bool) -> str:
+    """Two kinds of evidence, which answer two different questions.
+
+    The source's own flag is about THIS posting: hiring.cafe carries "Offers
+    Sponsorship" / "Does Not Offer Sponsorship" / "U.S. Citizenship is
+    Required" extracted from the listing. A screening *verdict* is about the
+    EMPLOYER -- "State Street files hundreds of H-1B petitions a year" says
+    nothing about whether this particular req is open to one, and the model
+    never sees the source's field, so it reports `not_mentioned` and then
+    answers from filing history.
+
+    So a screening overrides the flag only where it read a statement in the
+    posting itself. Otherwise a posting the source marks as not sponsoring
+    stays a blocker, which is the safer direction: one lost opportunity among
+    a thousand listings, against an application that cannot be accepted.
+    """
+    stated = screen.get("statement") if ok else None
+    if stated == "no_sponsorship":
+        return "not_supported"
+    if stated == "sponsors":
+        return "supported"
+    if job.get("visa_sponsorship") is False:
+        return "not_supported"
+    if ok:
+        return screen.get("verdict") or "unknown"
+    return "likely" if job.get("visa_sponsorship") is True else "unknown"
+
+
 def assess(row: dict) -> dict:
     """Recompute on every read: manual conclusion > edited tags > source evidence.
 
@@ -55,15 +83,10 @@ def assess(row: dict) -> dict:
     auto_tags = {
         "new_grad": ("yes" if ng else "no") if ng is not None else
                     ("yes" if yoe <= 1 else "no") if yoe is not None else "unknown",
-        "sponsorship": (screen.get("verdict") or "unknown") if ok else
-                       "likely" if job.get("visa_sponsorship") is True else "unknown",
+        "sponsorship": _sponsorship(job, screen, ok),
         "citizenship": ("yes" if citizenship else "no") if citizenship is not None else
                        "yes" if job.get("security_clearance") not in (None, "", "None") else "unknown",
     }
-    if ok and screen.get("statement") == "no_sponsorship":
-        auto_tags["sponsorship"] = "not_supported"
-    elif ok and screen.get("statement") == "sponsors":
-        auto_tags["sponsorship"] = "supported"
     saved = row.get("review_overrides") or {}
     tags = {**auto_tags, **saved.get("tags", {})}
     blockers = []

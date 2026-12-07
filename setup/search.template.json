@@ -127,6 +127,14 @@
       "max_age_days": 7
     }
   },
+  "prescreen": {
+    "_readme": "Free pre-screen after every scan: reads the postings nobody has read yet (no model, no cost) and marks Not suitable only the ones whose own text states a bar -- US citizenship, a security clearance, ITAR, or a refusal to sponsor. Every body it fetches is kept, so the local Top picks ranking can read the posting on the day it is found.",
+    "enabled": true,
+    "_max_per_run": "Cap per scan. Only postings with no stored body are read, so this drains the backlog over a few scans and then only touches new jobs.",
+    "max_per_run": 600,
+    "_concurrency": "Parallel fetches. Free and network-bound, so wider than screening.",
+    "concurrency": 8
+  },
   "screening": {
     "_readme": "Post-fetch screening of every new job with Claude Code or Codex on your subscription: reads the description, web-searches the employer's H-1B history (cached per company), judges new-grad fit.",
     "enabled": true,
@@ -183,6 +191,8 @@
     ],
     "_max_min_yoe": "Drop if the posting's minimum years of experience is above this.",
     "max_min_yoe": 1,
+    "_max_min_yoe_titled_new_grad": "The ceiling instead applied when the TITLE says new grad, intern, associate, junior, early career or level I (and carries no senior/staff/principal/lead word). Employers routinely title a role for new graduates and still write \"2+ years\" as a floor that internships and coursework satisfy. Still bounded: an \"Engineer I\" asking for five years is not a new-grad role whatever the title says.",
+    "max_min_yoe_titled_new_grad": 3,
     "_infer_yoe_from_description": "Sources that carry no seniority/experience metadata: read the posting text and infer the minimum years (a new-grad phrase counts as 0) before applying max_min_yoe.",
     "infer_yoe_from_description": [
       "startupjobs"
@@ -191,9 +201,13 @@
     "require_stated_yoe": [
       "startupjobs"
     ],
-    "_exclude_security_clearance": "Drop postings that need any security clearance.",
+    "_exclude_companies": "Company name must match none of these. Same matching as title_include/title_exclude ('word:' / 'stem:' / 2-3 letter entries matched whole). Useful for employers whose postings always require citizenship or a clearance: exclude_security_clearance below only reads a metadata field, which the GitHub-feed sources (Simplify aside) do not carry, so a defense contractor arriving from one of them passes every rule. Example: [\"rtx\", \"lockheed\", \"gdit\", \"word:saic\"].",
+    "exclude_companies": [],
+    "_exclude_security_clearance": "Drop postings that need any security clearance. Only hiring.cafe and Simplify fill in the field this reads; for every other source the requirement is in the posting text, where the free pre-screen or the paid screening finds it.",
     "exclude_security_clearance": true,
     "_max_age_hours": "Drop postings whose estimated publish date is older than this many hours. null = off.",
-    "max_age_hours": null
+    "max_age_hours": null,
+    "_max_age_hours_titled_new_grad": "The window instead applied when the TITLE says new grad, intern, associate, junior, early career or level I. New-graduate programmes are advertised months ahead of their start, so a window tight enough to drop stale listings also discards exactly those roles. null = use max_age_hours for everything.",
+    "max_age_hours_titled_new_grad": null
   }
 }

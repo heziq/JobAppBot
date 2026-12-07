@@ -187,7 +187,7 @@ $('#tabs').addEventListener('click', e => {
 });
 
 // ---------------- jobs ----------------
-let mode = '24h', rows = [];
+let mode = '24h', rows = [], lastShown = [];
 function jobDetails(j, r) {
   return `<dl class="kv">
     <dt>Workplace</dt><dd>${esc(j.workplace_type || '')}</dd>
@@ -266,6 +266,34 @@ function duplicateBadge(r) {
 // checkbox makes easy. Re-screening stays a deliberate per-row click.
 const selected = new Set();
 const selectable = r => !r.screening && !r.screening_running;
+// "Screen now" in the toolbar is the same paid call as the selection bar, with
+// the current list as its selection. Defined here rather than with the rest of
+// the pre-screen code because render() calls it on every draw.
+let prescreenRunning = false;
+const unscreenedIn = list => list.filter(selectable);
+const AI_BATCH = 10;
+// The paid step runs one screenful at a time, highest score first: ten is what fits
+// in one reading and what a cost confirmation can state honestly. Clicking again
+// takes the next ten, because the ten just screened are no longer unscreened.
+function nextForAI(list) {
+  return unscreenedIn(list)
+    .slice()
+    .sort((a, b) => (b.ranking?.score || 0) - (a.ranking?.score || 0))
+    .slice(0, AI_BATCH);
+}
+function renderScreenNow() {
+  const button = $('#screenNow');
+  if (!button) return;
+  const batch = nextForAI(lastShown);
+  const left = unscreenedIn(lastShown).length;
+  button.disabled = !batch.length || prescreenRunning;
+  button.textContent = batch.length ? `Review top ${batch.length} with AI` : 'All reviewed';
+  button.title = batch.length
+    ? `Paid: send the ${batch.length} highest-scoring unscreened job${batch.length === 1 ? '' : 's'} in this list `
+      + `(scores ${batch[batch.length - 1].ranking?.score ?? '?'}-${batch[0].ranking?.score ?? '?'}) to your AI provider. `
+      + `${left} unscreened here; click again for the next ${AI_BATCH}.`
+    : 'Every job in this list has been screened';
+}
 function selectBox(r) {
   if (!selectable(r)) return '';
   return `<input type="checkbox" class="row-select" data-select="${esc(r.id)}" ${selected.has(r.id) ? 'checked' : ''}
@@ -303,11 +331,37 @@ async function screenSelected() {
     button.disabled = false;
   }
 }
+// The local score, shown on every row and used to order the Top picks view. The
+// class makes a weak match visibly weak: at registry scale most rows are weak.
+// Two numbers, never blended on the row: "can I get it" and "is it for me" fail in
+// different ways, and a single figure hides which one is low.
+const scoreClass = n => n >= 70 ? 'ok' : n >= 45 ? 'warn' : '';
+const partsTitle = parts => Object.entries(parts).map(([name, p]) => `  ${name}: ${p.points} — ${p.why}`).join('\n');
+function scoreBadge(r) {
+  const k = r.ranking;
+  if (!k) return '';
+  const title = `Eligible ${k.eligible}/100 — can you get it?\n${partsTitle(k.eligible_parts)}\n`
+    + `\nMatch ${k.match}/100 — is it the right job for you?\n${partsTitle(k.match_parts)}\n`
+    + `\n${k.fresh.why}\n${k.location ? k.location.why + (k.location.points ? ` (+${k.location.points})` : '') + '\n' : ''}Combined ${k.score} is the default ordering only.`;
+  return `<span class="scores" title="${esc(title)}"><span class="badge score ${scoreClass(k.eligible)}">${k.eligible}</span>`
+    + `<span class="badge score ${scoreClass(k.match)}">${k.match}</span></span>`
+    + (k.resume ? `<span class="badge resume" title="${esc(k.resume_why)}">${esc(k.resume.toUpperCase())}</span>` : '');
+}
+function scoreLine(r) {
+  const k = r.ranking;
+  if (!k) return '';
+  const group = (label, score, parts) => `<strong>${label} ${score}/100</strong> — ` + Object.entries(parts)
+    .map(([name, p]) => `${esc(name)} ${p.points}: ${esc(p.why)}`).join(' · ');
+  return `<p class="help score-why">${group('Eligible', k.eligible, k.eligible_parts)}<br>`
+    + `${group('Match', k.match, k.match_parts)}<br>`
+    + `${k.resume ? `<strong>Resume:</strong> ${esc(k.resume_why)}. ` : ''}${esc(k.fresh.why)}.`
+    + `${k.location && k.location.points ? ` <strong>${esc(k.location.why)}</strong> (+${k.location.points}).` : ''}</p>`;
+}
 function rowHtml(r) {
   const j = r.job, link = j.apply_url || r.hc_url;
   return `<div class="job" data-id="${esc(r.id)}">
       <div class="row">
-        <div class="title">${selectBox(r)}${screenButton(r, true)}<span class="chev" aria-hidden="true">&#9654;</span><a href="${esc(link)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(j.title)}</a>
+        <div class="title">${selectBox(r)}${screenButton(r, true)}${scoreBadge(r)}<span class="chev" aria-hidden="true">&#9654;</span><a href="${esc(link)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(j.title)}</a>
           ${isRecent(r.first_seen) && !earlierCopies(r).length ? '<span class="badge warn">new</span>' : ''}${duplicateBadge(r)}${(srcFilter === 'all') ? `<span class="badge" title="found via ${esc(j.via || 'hiringcafe')}">${esc(VIA_LABEL[j.via] || 'hiring.cafe')}</span>` : ''}${reviewBadges(r)}${badge(r.app_status)}</div>
         <div class="muted" title="${esc(j.company)}">${esc(j.company)}</div>
         <div class="muted" title="${esc(j.location)}">${esc(j.location || '')}</div>
@@ -315,6 +369,7 @@ function rowHtml(r) {
         ${rowActions(r)}
       </div>
       <div class="details">
+        ${scoreLine(r)}
         ${screenBlock(r)}
         ${(r.duplicates || []).length ? `<p class="help">Related listings: ${r.duplicates.map(d => `<a href="${esc(d.apply_url || '#')}" target="_blank" rel="noopener">${esc(VIA_LABEL[d.via] || d.via)}</a> (${d.match_type === 'exact' ? 'same employer posting' : 'possible repeat'}, ${esc(d.location || 'no location')}, found ${esc(fmt(d.first_seen))}${d.app_status ? ', application ' + esc(STATUS_LABEL[d.app_status] || d.app_status) : ''})`).join('; ')}</p>` : ''}
         ${jobDetails(j, r)}
@@ -359,21 +414,25 @@ function render() {
     || (a.job.title || '').localeCompare(b.job.title || '')
     || (a.job.location || '').localeCompare(b.job.location || '');
   const hideUnlikely = $('#hideUnlikely').checked;
-  const shown = rows.filter(r => srcFilter === 'all' || (r.job.via || 'hiringcafe') === srcFilter)
+  let shown = rows.filter(r => srcFilter === 'all' || (r.job.via || 'hiringcafe') === srcFilter)
                     .filter(r => !hideUnlikely || r.review?.state !== 'not_suitable')
-                    .filter(r => !q || [r.title, r.company, r.location].join(' ').toLowerCase().includes(q))
-                    .sort(compare);
-  const listingSets = listingGroups(shown).sort((a, b) => compare(a[0], b[0]));
+                    .filter(r => !q || [r.title, r.company, r.location].join(' ').toLowerCase().includes(q));
+  shown = mode === 'top' ? shown : shown.sort(compare);
+  const listingSets = mode === 'top' ? listingGroups(shown) : listingGroups(shown).sort((a, b) => compare(a[0], b[0]));
   $('#count').textContent = (listingSets.length === shown.length ? `${shown.length} job${shown.length === 1 ? '' : 's'}`
     : `${listingSets.length} job group${listingSets.length === 1 ? '' : 's'} · ${shown.length} listings`) + (srcFilter !== 'all' || q ? ` (of ${rows.length})` : '');
   // Drop selections for rows that are gone or have since been screened, so the
   // count and the estimate never describe jobs the batch would not screen.
+  lastShown = shown;      // what "Screen now" works on: exactly what you can see
+  renderScreenNow();
   const visible = new Set(shown.filter(selectable).map(r => r.id));
   for (const id of [...selected]) if (!visible.has(id)) selected.delete(id);
   renderSelectionBar();
   if (!shown.length) { $('#list').innerHTML = mode === 'pending' ? '<div class="empty">No pending jobs match these filters. Use the clock button on a job to save it for a referral or later.</div>' : '<div class="empty">Nothing here. Run <code>jobfilter run</code> to fetch.</div>'; return; }
   const groups = new Map();
-  for (const listingSet of listingSets) { const k = groupKey(listingSet[0]); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(listingSet); }
+  // Top picks is one ranked list: grouping it by the day a job was found would
+  // undo the ranking, which is the only thing that view is for.
+  for (const listingSet of listingSets) { const k = mode === 'top' ? `Best matches, highest score first` : groupKey(listingSet[0]); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(listingSet); }
   const withRuns = list => list.map((group, i) => {
     const r = group[0];
     const same = x => x && (x[0].job.company || '').toLowerCase() === (r.job.company || '').toLowerCase();
@@ -390,6 +449,7 @@ async function load() {
   let path = '/api/jobs';
   if (mode === '24h') path += '?since=24'; else if (mode === '72h') path += '?since=72';
   else if (mode === 'date') path += '?date=' + encodeURIComponent($('#date').value || '');
+  else if (mode === 'top') path += '?top=1&sort=' + encodeURIComponent($('#topSort').value || 'combined');
   if (mode === 'pending') path += '?pending=1';
   rows = (await api(path)).filter(r => mode === 'pending' || !r.filter_reason); render();
   document.querySelectorAll('#list .job').forEach(el => el.classList.toggle('open', openJobs.has(el.dataset.id)));
@@ -404,13 +464,24 @@ async function loadDates() {
   $('#date').innerHTML = dates.map(d => `<option value="${d.date}">${d.date} (${d.count})</option>`).join('') || '<option value="">no data</option>';
   if (dates.some(d => d.date === selected)) $('#date').value = selected;
 }
+function setMode(value) {
+  mode = value;
+  // Top picks lives in the actions row, not the #mode segmented control, so it
+  // is highlighted with .primary (the action-button "active" look) instead of
+  // the segmented control's .on.
+  document.querySelectorAll('#mode button').forEach(x => x.classList.toggle('on', x.dataset.mode === mode));
+  $('#topPicksBtn').classList.toggle('primary', mode === 'top');
+  $('#date').hidden = mode !== 'date';
+  $('#topSort').hidden = mode !== 'top';
+  load();
+}
 $('#mode').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
-  mode = b.dataset.mode;
-  document.querySelectorAll('#mode button').forEach(x => x.classList.toggle('on', x === b));
-  $('#date').hidden = mode !== 'date'; load();
+  setMode(b.dataset.mode);
 });
+$('#topPicksBtn').addEventListener('click', () => setMode('top'));
 $('#date').addEventListener('change', load);
+$('#topSort').addEventListener('change', load);
 $('#srcTabs').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   srcFilter = b.dataset.src;
@@ -989,9 +1060,91 @@ $('#answers').addEventListener('click', async e => {
   await api('/api/answers/delete', { id: Number(b.dataset.del) }); loadProfile();
 });
 
+// ---------------- pre-screen ----------------
+// Two buttons sit next to Scan now. "Pre-screen (free)" reads the postings of
+// every unscreened job that passed the search rules and rejects only what the
+// text states outright -- no model, no cost. "Screen now" is the paid step,
+// and deliberately works on the jobs currently in view rather than the whole
+// backlog, so the bill matches what you are looking at.
+let prescreenTimer, prescreenRequest = 0, prescreenStarting = false;
+function renderPrescreen(state) {
+  prescreenRunning = Boolean(state.running);
+  const busy = prescreenStarting || prescreenRunning;
+  $('#prescreenNow').disabled = busy;
+  $('#prescreenSpinner').hidden = !busy;
+  $('#prescreenLabel').textContent = busy ? 'Reading postings…' : 'Pre-screen (free)';
+  const pending = state.pending;
+  $('#prescreenNow').title = busy ? 'Reading the postings of unscreened jobs'
+    : (pending ? `Free: read ${pending} unscreened posting${pending === 1 ? '' : 's'} and reject only the ones whose own text states a citizenship, clearance or export-control bar, or that it will not sponsor. No model is called.`
+               : 'Nothing to pre-screen: every job that passed the rules already has a screening.');
+  $('#prescreenStatus').textContent = state.message || '';
+  $('#prescreenStatus').title = (state.blocked || []).map(x => `${x.company}: ${x.title} — ${x.tag}`).join('\n') || (state.message || '');
+  $('#prescreenStatus').classList.toggle('error', /failed/i.test(state.message || ''));
+  renderScreenNow();
+}
+async function refreshPrescreen() {
+  clearTimeout(prescreenTimer);
+  const request = ++prescreenRequest;
+  try {
+    const state = await api('/api/prescreen');
+    if (request !== prescreenRequest) return;
+    if (state.error) throw new Error(state.error);
+    const completed = !state.running && prescreenRunning;
+    renderPrescreen(state);
+    if (completed) await load();      // rejected jobs change suitability, so reload the list
+  } catch (e) {
+    if (request !== prescreenRequest) return;
+  } finally {
+    if (request === prescreenRequest && prescreenRunning) prescreenTimer = setTimeout(refreshPrescreen, 1500);
+  }
+}
+async function startPrescreen() {
+  if (prescreenStarting || prescreenRunning) return;
+  prescreenStarting = true;
+  ++prescreenRequest; clearTimeout(prescreenTimer);
+  renderPrescreen({ running: false, message: 'Starting…' });
+  try {
+    const state = await api('/api/prescreen', {});
+    if (state.error) throw new Error(state.error);
+    prescreenStarting = false;
+    renderPrescreen(state);
+    if (!state.running) await load();
+  } catch (e) {
+    prescreenStarting = false;
+    renderPrescreen({ running: false, message: `Pre-screen failed to start: ${e.message}` });
+  } finally {
+    prescreenTimer = setTimeout(refreshPrescreen, 1000);
+  }
+}
+async function screenShown() {
+  const batch = nextForAI(lastShown);
+  if (!batch.length) return;
+  const ids = batch.map(r => r.id);
+  const per = screeningCostPerJob;
+  const cost = per ? ` This costs up to about $${(ids.length * per).toFixed(2)}.` : '';
+  const list = batch.map(r => `  ${r.ranking?.score ?? '?'}  ${r.job.company} — ${r.job.title}`).join('\n');
+  if (!confirm(`Send these ${ids.length} to AI screening?${cost}\n\n${list}\n\nClick the button again afterwards for the next ${AI_BATCH}.`)) return;
+  const button = $('#screenNow');
+  button.disabled = true;
+  try {
+    const r = await api('/api/screen-batch', { job_ids: ids });
+    if (r.error) throw new Error(r.error);
+    $('#prescreenStatus').textContent = `Screening ${r.started} job${r.started === 1 ? '' : 's'}… the list refreshes as results land.`;
+    $('#prescreenStatus').classList.toggle('error', false);
+    await load();
+  } catch (e) {
+    $('#prescreenStatus').textContent = 'Could not start screening: ' + e.message;
+    $('#prescreenStatus').classList.toggle('error', true);
+    button.disabled = false;
+  }
+}
+$('#prescreenNow').addEventListener('click', startPrescreen);
+$('#screenNow').addEventListener('click', screenShown);
+
 function showTab(name) { const b = document.querySelector(`#tabs button[data-tab="${name}"]`); if (b) b.click(); }
 window.addEventListener('hashchange', () => showTab(location.hash.slice(1) || 'jobs'));
 refreshProviders();
 refreshScan();
+refreshPrescreen();
 loadApps();
 loadDates().then(load).then(() => { if (location.hash && location.hash !== '#jobs') showTab(location.hash.slice(1)); });

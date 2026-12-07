@@ -1,6 +1,7 @@
 import unittest
 
 from jobFilter import title_keywords as tk
+from jobFilter import filters
 from jobFilter.filters import apply_rules
 from jobFilter.sources import _job
 
@@ -161,3 +162,67 @@ class TitleRuleIntegrationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AgeWindowByTitleTests(unittest.TestCase):
+    """A new-graduate programme is advertised months before it starts, so the
+    window that keeps the aggregators' re-crawled 2015 listings out also throws
+    away the roles being looked for. Fidelity posted "April 2027 - Leap
+    Software Engineer" in August 2026 and it was dropped as stale.
+    """
+    RULES = {'max_age_hours': 1080, 'max_age_hours_titled_new_grad': 2160}
+
+    def job(self, title, days_old):
+        import time
+        from datetime import datetime, timezone
+        when = datetime.fromtimestamp(time.time() - days_old * 86400, tz=timezone.utc).isoformat()
+        return _job('hiringcafe', id=f'{title}|{days_old}', dedup_key=f'{title}|{days_old}',
+                    title=title, company='Example', countries=['US'],
+                    category='Software Development', published_at=when, published_millis=None)
+
+    def kept(self, title, days_old):
+        kept, _ = apply_rules([self.job(title, days_old)], self.RULES)
+        return bool(kept)
+
+    def test_an_ordinary_posting_keeps_the_ordinary_window(self):
+        self.assertTrue(self.kept('Software Engineer', 40))
+        self.assertFalse(self.kept('Software Engineer', 60))
+
+    def test_a_new_grad_title_gets_the_longer_one(self):
+        self.assertTrue(self.kept('April 2027 - Leap Software Engineer', 60))
+        self.assertTrue(self.kept('Associate Full Stack Software Engineer', 85))
+
+    def test_the_longer_window_still_ends(self):
+        """The aggregators re-crawl genuinely ancient listings; this is the
+        rule that keeps them out, and it still has to."""
+        self.assertFalse(self.kept('Software Engineer I', 200))
+        self.assertFalse(self.kept('Software Engineer Intern', 400))
+
+    def test_without_the_second_tier_nothing_changes(self):
+        kept, _ = apply_rules([self.job('Software Engineer I', 60)], {'max_age_hours': 1080})
+        self.assertEqual(kept, [])
+
+
+class FutureYearInTitleTests(unittest.TestCase):
+    """Separate from seniority: a title naming a date that has not arrived
+    cannot be the stale re-crawl the age window exists to drop."""
+
+    def test_a_future_year_is_recognised(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        for title in ["April 2027 - Leap Software Engineer",
+                      "October 2027 - Leap Software Engineer",
+                      "Software Engineer Intern (AI / ML) - Summer 2027"]:
+            self.assertTrue(filters.names_a_future_year(title, now), title)
+
+    def test_a_past_or_absent_year_is_not(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        for title in ["Software Engineer", "2024 New Grad Software Engineer",
+                      "Software Engineer, 2026 Cohort", "Engineer II"]:
+            self.assertFalse(filters.names_a_future_year(title, now), title)
+
+    def test_it_widens_the_age_window(self):
+        rules = {'max_age_hours': 1080, 'max_age_hours_titled_new_grad': 2160}
+        self.assertEqual(filters.age_limit_hours("April 2027 - Leap Software Engineer", rules), 2160)
+        self.assertEqual(filters.age_limit_hours("Software Engineer", rules), 1080)

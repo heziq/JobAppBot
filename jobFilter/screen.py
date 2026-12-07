@@ -194,6 +194,8 @@ def screen_job(store: Store, row: dict[str, Any], cfg: dict[str, Any]) -> dict[s
     ckey = company_key(job.get("company") or "")
     cached = store.company_sponsorship(ckey, cfg["company_cache_days"]) if ckey else None
     description = fetch_description(row)
+    if description.strip():
+        store.save_description(row["id"], description)
     t0 = time.time()
 
     # The description is already in hand here, so reading it for a stated

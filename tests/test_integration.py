@@ -383,7 +383,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_thinking_level_reaches_screening_runner(self):
         cfg = screen.screening_config({'screening': {'provider': 'codex', 'codex_reasoning_effort': 'medium'}})
-        with patch.object(screen, 'fetch_description', return_value='No sponsorship.'), patch.object(screen, 'run_codex', return_value=(VERDICT, {})) as run:
+        with patch.object(screen, 'fetch_description', return_value='Build backend services in Python.'), patch.object(screen, 'run_codex', return_value=(VERDICT, {})) as run:
             screen.screen_job(self.store, self.store.get('test'), cfg)
         self.assertEqual(run.call_args.kwargs['reasoning_effort'], 'medium')
 

@@ -15,7 +15,8 @@ class SuitabilityTests(unittest.TestCase):
     def test_uncertainty_is_not_a_rejection(self):
         for row in ({'job': {}}, self.row(verdict='unlikely'), self.row(new_grad_fit=None),
                     self.row(status='failed'), {'job': {}, 'filter_reason': "country ? not in ['US']"},
-                    {'job': {}, 'filter_reason': 'experience not stated in posting'}):
+                    {'job': {}, 'filter_reason': 'experience not stated in posting'},
+                    {'job': {'visa_sponsorship': None}}):
             with self.subTest(row=row):
                 self.assertEqual(assess(row)['state'], 'needs_review')
 
@@ -25,11 +26,34 @@ class SuitabilityTests(unittest.TestCase):
                     self.row(requires_citizenship=True),
                     {**self.row(), 'filter_reason': "country ['IN'] not in ['US']"},
                     {**self.row(), 'job': {'min_yoe': 3}},
-                    {'job': {'min_yoe': 3}}):
+                    {'job': {'min_yoe': 3}},
+                    # The source's own flag, before anything has screened the posting --
+                    # hiring.cafe sets this False for "Does Not Offer Sponsorship" and for
+                    # "U.S. Citizenship is Required", and it was being silently dropped to
+                    # 'unknown' (only `is True` was checked), leaving the job Needs review.
+                    {'job': {'visa_sponsorship': False}}):
             with self.subTest(row=row):
                 review = assess(row)
                 self.assertEqual(review['state'], 'not_suitable')
                 self.assertTrue(review['reasons'])
+
+    def test_employer_filing_history_does_not_overrule_what_the_posting_says(self):
+        """Found live: 27 postings hiring.cafe marks "Does Not Offer
+        Sponsorship" were sitting Suitable because a screening had returned
+        `likely`. Every one of those screenings reported `statement:
+        not_mentioned` -- the model never sees the source's field, so it fell
+        back to filing history, which answers a question about the employer,
+        not about this req."""
+        row = {**self.row(verdict='likely', statement='not_mentioned'),
+               'job': {'visa_sponsorship': False}}
+        self.assertEqual(assess(row)['state'], 'not_suitable')
+        self.assertIn('Sponsorship explicitly not supported', assess(row)['reasons'])
+
+    def test_but_reading_the_posting_does_overrule_it(self):
+        """`sponsors` means the model found the statement in the body. That is
+        the same kind of evidence as the source's flag, and fresher."""
+        row = {**self.row(statement='sponsors'), 'job': {'visa_sponsorship': False}}
+        self.assertEqual(assess(row)['state'], 'suitable')
 
     def test_overrides_and_reset_are_state_transitions(self):
         row = self.row(statement='no_sponsorship')

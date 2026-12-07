@@ -21,6 +21,74 @@ def _get_json(url: str, **kw) -> Any:
     return r.json()
 
 
+# ----- generic fallbacks ----------------------------------------------------------
+# Measured 2026-11-30 over the 287 postings this install could not read: a third
+# were simply never read (the adapters below handle them, the scan just never ran
+# the pre-screen), and most of the rest are ordinary server-rendered pages on
+# ATSs too small to each deserve an adapter -- iCIMS, amazon.jobs, JazzHR,
+# Breezy. Two generic layers cover those. What they cannot cover is a
+# JavaScript-rendered board (UltiPro, Oracle Recruiting, Dover render ~300
+# characters of shell), which needs a browser and is left unread.
+_NON_CONTENT = re.compile(r"(?is)<(script|style|noscript|svg|template|iframe)\b[^>]*>.*?</\1>")
+# A posting page carries at least this much visible text. Below it the response
+# is an empty single-page-app shell, and storing its chrome as the description
+# would both hide the job from a later retry and pollute the resume match.
+_MIN_PAGE_TEXT = 1200
+# Wording a job posting has and a careers landing or search page does not.
+_CUES = ("responsibilit", "qualification", "requirement", "what you", "you will", "you'll",
+         "preferred", "minimum", "about the role", "job description",
+         "years of experience", "bachelor", "degree in")
+
+
+def _looks_like_posting(text: str) -> bool:
+    low = text.lower()
+    return any(cue in low for cue in _CUES)
+
+
+def _page(url: str) -> str:
+    r = requests.get(url, impersonate="chrome", timeout=60)
+    r.raise_for_status()
+    return r.text
+
+
+def jsonld_description(html: str) -> str:
+    """The description from a schema.org JobPosting block, or "".
+
+    Google's job-posting markup is near-universal because employers want the
+    listing indexed, so this one reader covers Workday, Jobvite, Apple and an
+    unbounded tail of boards with no API at all.
+    """
+    for block in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I):
+        try:
+            items = json.loads(block)
+        except ValueError:
+            continue
+        for it in (items if isinstance(items, list) else [items]):
+            if isinstance(it, dict) and it.get("@type") == "JobPosting" and it.get("description"):
+                return html_to_text(it["description"])
+    return ""
+
+
+def _generic(url: str) -> str:
+    """Last resort: the posting's own page, read as a page."""
+    if not url.startswith(("http://", "https://")):
+        return ""
+    html = _page(url)
+    found = jsonld_description(html)
+    if found.strip():
+        return found
+    text = html_to_text(_NON_CONTENT.sub(" ", html)).strip()
+    # Navigation and footers come along. That is tolerable: the restriction
+    # patterns are matched per sentence and the matched sentence is stored as
+    # inspectable evidence, so chrome cannot silently reject a job. What is not
+    # tolerable is storing a *different* page as this job's description -- an
+    # aggregator sometimes carries a board's search URL rather than a posting
+    # URL, and that page is all chrome. Measured on this install's own backlog,
+    # the two tests below separate them cleanly: a board search page scored
+    # 2,046 characters and 0 cues, real postings 1,600-6,700 characters and 1-10.
+    return text if len(text) >= _MIN_PAGE_TEXT and _looks_like_posting(text) else ""
+
+
 def fetch_description(row: dict[str, Any]) -> str:
     """Best-effort plain-text description; empty string when no server-side path exists."""
     job = row["job"]
@@ -44,48 +112,56 @@ def fetch_description(row: dict[str, Any]) -> str:
                 # Do not silently replace an unverified original with aggregator text.
                 return "YC Visa Sponsorship: verification unavailable\nFetch the original apply URL, including its visa sidebar."
     try:
-        if job.get("via") == "hiringcafe":
-            return HiringCafeClient().job_description_text(row["id"])
-        m = re.match(r"https://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([^/?#]+)/job/(.+?)(?:\?|$)", url, re.I)
-        if m:  # Workday: same path under /wday/cxs/<tenant>/<site>/job/...
-            tenant, wd, site, rest = m.groups()
-            d = _get_json(f"https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/job/{rest}")
-            return html_to_text((d.get("jobPostingInfo") or {}).get("jobDescription") or "")
-        m = re.search(r"greenhouse\.io/([^/?#]+)/jobs/(\d+)", url)
-        if m:
-            d = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{m.group(1)}/jobs/{m.group(2)}")
-            return html_to_text(urllib.parse.unquote(d.get("content") or "").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
-        m = re.search(r"jobs\.lever\.co/([^/?#]+)/([0-9a-f-]{36})", url)
-        if m:
-            d = _get_json(f"https://api.lever.co/v0/postings/{m.group(1)}/{m.group(2)}")
-            return html_to_text(d.get("description") or "") + "\n" + "\n".join(html_to_text(x.get("content") or "") for x in d.get("lists") or [])
-        m = re.search(r"jobs\.smartrecruiters\.com/([^/?#]+)/(\d+)", url)
-        if m:
-            d = _get_json(f"https://api.smartrecruiters.com/v1/companies/{m.group(1)}/postings/{m.group(2)}")
-            secs = (d.get("jobAd") or {}).get("sections") or {}
-            return "\n\n".join(html_to_text(v.get("text") or "") for v in secs.values() if isinstance(v, dict))
-        if job.get("via") == "startupjobs" and "startup.jobs/" in url:  # JobPosting JSON-LD on the listing page
-            r = requests.get(url, impersonate="chrome", timeout=60)
-            for block in re.findall(r'<script type="application/ld\+json">(.*?)</script>', r.text, re.S):
-                try:
-                    items = json.loads(block)
-                except ValueError:
-                    continue
-                for it in (items if isinstance(items, list) else [items]):
-                    if isinstance(it, dict) and it.get("@type") == "JobPosting" and it.get("description"):
-                        return html_to_text(it["description"])
-            return ""
-        m = re.search(r"jobs\.ashbyhq\.com/([^/?#]+)/([0-9a-f-]{36})", url)
-        if m:
-            d = _get_json(f"https://api.ashbyhq.com/posting-api/job-board/{m.group(1)}?includeCompensation=true")
-            for jp in d.get("jobs") or []:
-                if jp.get("id") == m.group(2):
-                    return jp.get("descriptionPlain") or html_to_text(jp.get("descriptionHtml") or "")
+        found = _from_ats(job, url, row["id"])
+    except Exception:
+        found = ""
+    if found.strip():
+        return found
+    try:
+        return _generic(url)
     except Exception:
         return ""
+
+
+def _from_ats(job: dict[str, Any], url: str, job_id: str) -> str:
+    """The posting from the ATS's own JSON, or "" to fall through to `_generic`."""
+    if job.get("via") == "hiringcafe":
+        return HiringCafeClient().job_description_text(job_id)
+    m = re.match(r"https://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([^/?#]+)/job/(.+?)(?:\?|$)", url, re.I)
+    if m:  # Workday: same path under /wday/cxs/<tenant>/<site>/job/...
+        tenant, wd, site, rest = m.groups()
+        d = _get_json(f"https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/job/{rest}")
+        return html_to_text((d.get("jobPostingInfo") or {}).get("jobDescription") or "")
+    m = re.search(r"greenhouse\.io/([^/?#]+)/jobs/(\d+)", url)
+    if m:
+        d = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{m.group(1)}/jobs/{m.group(2)}")
+        return html_to_text(urllib.parse.unquote(d.get("content") or "").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+    m = re.search(r"jobs\.lever\.co/([^/?#]+)/([0-9a-f-]{36})", url)
+    if m:
+        d = _get_json(f"https://api.lever.co/v0/postings/{m.group(1)}/{m.group(2)}")
+        return html_to_text(d.get("description") or "") + "\n" + "\n".join(html_to_text(x.get("content") or "") for x in d.get("lists") or [])
+    m = re.search(r"jobs\.smartrecruiters\.com/([^/?#]+)/(\d+)", url)
+    if m:
+        d = _get_json(f"https://api.smartrecruiters.com/v1/companies/{m.group(1)}/postings/{m.group(2)}")
+        secs = (d.get("jobAd") or {}).get("sections") or {}
+        return "\n\n".join(html_to_text(v.get("text") or "") for v in secs.values() if isinstance(v, dict))
+    m = re.search(r"jobs\.ashbyhq\.com/([^/?#]+)/([0-9a-f-]{36})", url)
+    if m:
+        d = _get_json(f"https://api.ashbyhq.com/posting-api/job-board/{m.group(1)}?includeCompensation=true")
+        for jp in d.get("jobs") or []:
+            if jp.get("id") == m.group(2):
+                return jp.get("descriptionPlain") or html_to_text(jp.get("descriptionHtml") or "")
+        return ""  # the id is gone from the board: the posting is closed
+    m = re.search(r"apply\.workable\.com/([^/?#]+)/j/([0-9A-Za-z]+)", url)
+    if m:  # the apply page is a single-page app; its own API is not
+        d = _get_json(f"https://apply.workable.com/api/v2/accounts/{m.group(1)}/jobs/{m.group(2)}")
+        return html_to_text(d.get("description") or "") + "\n" + html_to_text(d.get("requirements") or "")
+    m = re.search(r"https://([a-z0-9-]+)\.bamboohr\.com/careers/(\d+)", url, re.I)
+    if m:
+        d = _get_json(f"https://{m.group(1)}.bamboohr.com/careers/{m.group(2)}/detail")
+        return html_to_text(((d.get("result") or {}).get("jobOpening") or {}).get("description") or "")
+    # startup.jobs and everything else: JobPosting markup, then the page itself.
     return ""
-
-
 
 
 # ----- stated sponsorship refusals -------------------------------------------------
@@ -142,20 +218,72 @@ def _fold(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").replace("’", "'").replace("‘", "'").lower())
 
 
+# The phrase list above needs the exact words in the exact order, and employers
+# pad the middle: "will not be PROVIDING visa sponsorship", "ineligible for
+# EMPLOYMENT visa sponsorship", "without the need for CURRENT OR FUTURE
+# EMPLOYMENT-BASED visa sponsorship", "will not provide IMMIGRATION
+# sponsorship". Audited 2026-12-04 over the 1,237 postings this install had read
+# and cleared: about 30 stated a refusal in a wording the list missed. These
+# patterns allow a short gap between the negation and "sponsor", or between
+# "sponsor" and a following negation, inside one sentence.
+_NEGATION = r"(?:not|n't|no|unable|cannot|never|ineligible|without)"
+_REFUSAL_RX = re.compile(
+    # negation, then sponsor: "does not and will not provide immigration related sponsorship"
+    rf"\b{_NEGATION}\b[^.?!]{{0,70}}\bsponsor|"
+    # sponsor, then negation: "work sponsorship for this position may not be available"
+    r"\bsponsorship\b[^.?!]{0,60}\b(?:is|are|will|may|can|be)\s+(?:not|n't|unavailable)\b|"
+    r"\bsponsorship\b[^.?!]{0,60}\b(?:isn't|won't|cannot|can't)\b|"
+    # temporary statuses named and then refused: "Individuals with temporary visas
+    # such as E, F-1 (including those with OPT or CPT) ... are not eligible for hire"
+    r"\b(?:f-?1|opt|cpt|temporary visas?|h-?1b?)\b[^.?!]{0,200}\b(?:not eligible|ineligible|will not be considered|cannot be considered)|"
+    # "may not be able to employ candidates who have ... certain U.S. visa categories"
+    r"not be able to (?:employ|hire)[^.?!]{0,120}\bvisa|"
+    # an authorization OPT can never be: permanent, indefinite, unrestricted
+    r"\bauthori[sz](?:ation|ed)\b[^.?!]{0,100}\b(?:permanently|indefinitely)\b|"
+    r"\b(?:indefinite|unrestricted|permanent)\s+(?:u\.?\s?s\.?\s+)?work\s+authori[sz]ation",
+    re.I)
+# A sentence that offers sponsorship, or limits a refusal to some candidates, is
+# not a refusal even when it contains a negation: "We do sponsor visas! However,
+# we aren't able to sponsor visas for every role and every candidate."
+_OFFER_RX = re.compile(
+    r"\b(?:we|will|do|does|can|happy to|able to)\s+(?:also\s+)?sponsor(?!ship)\b(?![^.?!]{0,10}\bnot\b)|"
+    r"\bsponsorship\s+(?:is\s+|may be\s+|will be\s+|can be\s+)?(?:available|offered|provided|supported)\b|"
+    r"\b(?:opt|cpt|f-?1)\b[^.?!]{0,30}\b(?:is|are)\s+(?:supported|welcome|accepted)|"
+    r"\blimited\b[^.?!]{0,30}sponsorship|case[- ]by[- ]case|"
+    # a summary saying the posting is silent: "does not specify a ... visa sponsorship policy"
+    r"\b(?:specify|specified|mention|mentioned|details|information)\b|"
+    r"\bfor every (?:role|candidate|position)|"
+    # benefit and event boilerplate that happens to say "sponsored"
+    r"sponsored (?:retirement|401|403|life|events?|insurance|plans?|benefits?|volunteer)|"
+    r"(?:executive|training|conference|corporate) sponsor", re.I)
+# Whatever a sentence says about sponsorship, it must say it about immigration:
+# "we do not sponsor events" and "no executive sponsor" are not refusals.
+_IMMIGRATION_CONTEXT = re.compile(
+    r"visa|immigra|h-?1b|work authori[sz]|authori[sz]ed to work|employment[- ]based|"
+    r"sponsorship|sponsor (?:you|candidates|applicants|individuals|employees|for work)|"
+    r"\bf-?1\b|\bopt\b|\bcpt\b|green card|right to work|legally", re.I)
+
+
 def stated_refusal(text: str) -> Optional[str]:
     """The sentence in which the posting states it will not sponsor, or None.
 
     The matched SENTENCE is returned rather than a boolean so the decision can
     be shown as evidence and checked by hand: this is used to skip a paid
     screening, and an unexplained rejection is worse than the money it saves.
+
+    Application-form questions ("Will you now or in the future require
+    sponsorship?") are skipped: asking is not refusing.
     """
     if not text:
         return None
     for sentence in _SENTENCE_SPLIT.split(text):
         folded = _fold(sentence)
-        if not folded or "sponsor" not in folded:
+        if not folded or folded.rstrip(" *").endswith("?"):
             continue
-        if any(p in folded for p in REFUSAL_PHRASES):
+        if "sponsor" in folded and any(p in folded for p in REFUSAL_PHRASES):
+            return " ".join(sentence.split())[:300]
+        if (_IMMIGRATION_CONTEXT.search(folded) and _REFUSAL_RX.search(folded)
+                and not _OFFER_RX.search(folded)):
             return " ".join(sentence.split())[:300]
     return None
 

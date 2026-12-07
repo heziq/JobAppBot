@@ -8,6 +8,7 @@
 </head>
 <body>
 <header>
+  <div class="hrow">
   <h1>jobFilter</h1>
   <div class="seg" id="tabs">
     <button data-tab="jobs" class="on">Jobs</button>
@@ -24,6 +25,11 @@
       <button data-mode="pending" title="Waiting for referral or saved to apply later, across all dates">Pending</button>
     </div>
     <select id="date" hidden></select>
+    <select id="topSort" hidden title="Which score orders Top picks">
+      <option value="combined">Best overall</option>
+      <option value="eligible">Most likely to be eligible</option>
+      <option value="match">Closest to my resume</option>
+    </select>
     <div class="seg" id="srcTabs" title="source">
       <button data-src="all" class="on">All sources</button>
     </div>
@@ -31,9 +37,16 @@
     <label class="chk" title="Hide jobs whose current suitability conclusion is Not suitable"><input type="checkbox" id="hideUnlikely"> hide not suitable</label>
   </div>
   <span class="count" id="count"></span>
-  <div class="scan-controls">
+  </div>
+  <!-- Actions keep their own row so they stay together at the left whatever the
+       zoom level: in one wrapping row they drifted to wherever the filters ended. -->
+  <div class="hrow actions">
     <button class="btn" id="scanNow" title="Fetch the latest jobs from all enabled sources using your saved filters and screening settings" aria-describedby="scanStatus"><span id="scanSpinner" class="activity-spinner" hidden aria-hidden="true"></span><span id="scanLabel">Scan now</span></button>
+    <button class="btn" id="prescreenNow" title="Free: read each unscreened posting and reject only the ones whose own text states a citizenship, clearance or export-control bar, or that it will not sponsor. No model is called." aria-describedby="prescreenStatus"><span id="prescreenSpinner" class="activity-spinner" hidden aria-hidden="true"></span><span id="prescreenLabel">Pre-screen (free)</span></button>
+    <button class="btn" id="topPicksBtn" data-mode="top" title="Free: rank everything still open by two local scores (eligible, match), computed offline. No model is called.">Top picks</button>
+    <button class="btn" id="screenNow" title="Paid: send the ten highest-scoring unscreened jobs in this list to your AI provider. Click again for the next ten." aria-describedby="prescreenStatus">Review top 10 with AI</button>
     <span id="scanStatus" role="status" aria-live="polite"></span>
+    <span id="prescreenStatus" role="status" aria-live="polite"></span>
   </div>
 </header>
 <main>

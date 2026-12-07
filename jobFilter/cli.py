@@ -138,15 +138,48 @@ def _run(args, report) -> int:
         from jobFilter.store import Store
         db_path = getattr(args, 'db', None) or DB_PATH
         store = Store(db_path)
-        excluded = [(job, reason) for job, reason in rejected if reason != "duplicate in batch"]
+        from jobFilter.filters import worth_storing
+        excluded = [(job, reason) for job, reason in rejected
+                    if reason != "duplicate in batch" and worth_storing(reason)]
         new = store.upsert_many(kept + [job for job, _ in excluded], run_id,
                                 rejection_reasons={job.id: reason for job, reason in excluded})
+        # Ashby sends the body with the listing, so storing it here costs nothing and
+        # lets the local score read the posting on the day it is found.
+        for job in kept:
+            body = inline_descriptions.get(job.id)
+            if body:
+                store.save_description(job.id, body)
         store.record_run(run_id, search_state, len(jobs), len(kept), len(new))
         report(kept=len(kept), new_jobs=len(new), message=f'{len(new)} new jobs saved. Checking suitability…')
         log(f"{len(new)} new (db now {store.count()} jobs); rule-excluded postings are saved with reasons")
         if args.new_only:
             kept_ids = {job.id for job in kept}
             to_print = [job for job in new if job.id in kept_ids]
+        # Free pre-screen, before the paid one: read the postings nobody has read
+        # yet and reject the ones whose own text states a bar. It costs nothing,
+        # it keeps every body it fetches (so the local ranking can read the
+        # posting on the day it is found), and running it first means the paid
+        # screening never pays for a posting that says "U.S. citizens only".
+        pcfg = cfg.get("prescreen") or {}
+        if pcfg.get("enabled", True) and not args.no_prescreen:
+            from jobFilter import prescreen as pre
+            # Postings read on an earlier scan, against rules added since.
+            again = pre.recheck_stored(store, rules=rules)
+            if again["counts"]["blocked"]:
+                log(f"re-checked stored postings: {again['counts']['blocked']} newly rejected by the current rules")
+                for b in again["blocked"]:
+                    log(f"  - {b['company']}: {b['title']} ({b['tag']})")
+            todo = store.unscreened(limit=int(pcfg.get("max_per_run", 600)), unread_only=True)
+            if todo:
+                report(message=f'Reading {len(todo)} postings (free)…')
+                log(f"pre-screening {len(todo)} unread posting(s), no model")
+                result = pre.prescreen_batch(store, todo, concurrency=int(pcfg.get("concurrency", 8)), rules=rules)
+                c = result["counts"]
+                log(f"pre-screened: {c['blocked']} rejected from the posting text, {c['clear']} need screening, "
+                    f"{c['no_description']} unreadable" + (f", {c['failed']} failed" if c["failed"] else ""))
+                for b in result["blocked"]:
+                    log(f"  - {b['company']}: {b['title']} ({b['tag']})")
+
         # Post-fetch screening of the new jobs (sponsorship + fit) with a small model.
         from jobFilter import screen
         scfg = screen.screening_config(cfg)
@@ -352,6 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--xlsx", type=Path, help="also write this run's list to an .xlsx file")
     r.add_argument("--max-pages", type=int, default=25)
     r.add_argument("--no-screen", action="store_true", help="skip the post-fetch LLM screening")
+    r.add_argument("--no-prescreen", action="store_true", help="skip the free pre-screen that reads the postings")
     r.add_argument("--db", type=Path, help="alternate job database")
     r.set_defaults(func=cmd_run)
 

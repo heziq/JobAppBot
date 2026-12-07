@@ -100,6 +100,12 @@ CREATE TABLE IF NOT EXISTS company_sponsorship (
     sources_json  TEXT,
     updated_at    TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS descriptions (
+    job_id      TEXT PRIMARY KEY REFERENCES jobs(id),
+    body        BLOB,                     -- zlib-compressed plain text, see scoring.pack
+    chars       INTEGER,
+    fetched_at  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS runs (
     run_id      TEXT PRIMARY KEY,
     started_at  TEXT NOT NULL,
@@ -361,6 +367,42 @@ class Store:
              json.dumps(data.get("sources") or []), data.get("model"), data.get("cost_usd"), _iso()))
         self.conn.commit()
 
+    def save_description(self, job_id: str, text: str) -> None:
+        """Keep a posting body once something has paid the request for it.
+
+        The pre-screen and the screening both fetch bodies; storing the text means the
+        local score can read the posting instead of guessing from a title, and a later
+        screening does not re-download it. Compressed, capped at 20k characters.
+        """
+        from jobFilter import scoring
+        if not (text or "").strip():
+            return
+        self.conn.execute(
+            "INSERT OR REPLACE INTO descriptions (job_id, body, chars, fetched_at) VALUES (?,?,?,?)",
+            (job_id, scoring.pack(text), len(text), _iso()))
+        self.conn.commit()
+
+    def description(self, job_id: str) -> str:
+        from jobFilter import scoring
+        row = self.conn.execute("SELECT body FROM descriptions WHERE job_id = ?", (job_id,)).fetchone()
+        return scoring.unpack(row["body"]) if row else ""
+
+    def description_map(self, job_ids: list[str]) -> dict[str, str]:
+        from jobFilter import scoring
+        if not job_ids:
+            return {}
+        out: dict[str, str] = {}
+        for chunk in (job_ids[i:i + 400] for i in range(0, len(job_ids), 400)):
+            sql = f"SELECT job_id, body FROM descriptions WHERE job_id IN ({','.join('?' * len(chunk))})"
+            for r in self.conn.execute(sql, chunk):
+                out[r["job_id"]] = scoring.unpack(r["body"])
+        return out
+
+    def company_verdicts(self) -> dict[str, str]:
+        """Every cached company sponsorship verdict, keyed by normalized company name."""
+        return {r["company_key"]: r["verdict"]
+                for r in self.conn.execute("SELECT company_key, verdict FROM company_sponsorship")}
+
     def screening_map(self, job_ids: Optional[list[str]] = None) -> dict[str, dict[str, Any]]:
         sql = "SELECT * FROM screenings"
         params: list[Any] = []
@@ -377,9 +419,19 @@ class Store:
             out[d["job_id"]] = d
         return out
 
-    def unscreened(self, limit: int = 50, since_hours: Optional[float] = None) -> list[dict[str, Any]]:
+    def unscreened(self, limit: int = 50, since_hours: Optional[float] = None,
+                   unread_only: bool = False) -> list[dict[str, Any]]:
+        """Jobs that passed the rules and have no screening verdict.
+
+        `unread_only` also drops the ones whose posting body is already stored.
+        A clear pre-screen deliberately stores no screening row (see
+        prescreen.py), so without this the automatic pre-screen would re-fetch
+        every posting it has already read, on every scan, forever.
+        """
         sql = "SELECT j.* FROM jobs j LEFT JOIN screenings s ON s.job_id = j.id WHERE s.job_id IS NULL AND j.filter_reason IS NULL"
         params: list[Any] = []
+        if unread_only:
+            sql += " AND NOT EXISTS (SELECT 1 FROM descriptions d WHERE d.job_id = j.id)"
         if since_hours is not None:
             sql += " AND j.first_seen >= ?"
             params.append((utc_now() - timedelta(hours=since_hours)).isoformat(timespec="seconds"))

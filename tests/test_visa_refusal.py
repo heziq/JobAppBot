@@ -65,10 +65,15 @@ class ScreenJobShortCircuitTests(unittest.TestCase):
     class FakeStore:
         def __init__(self):
             self.saved = {}
+            self.bodies = {}
         def company_sponsorship(self, *a, **k):
             return None
         def save_screening(self, job_id, data):
             self.saved[job_id] = data
+        def save_description(self, job_id, text):
+            # Screening keeps the body it paid to fetch, so the local score can
+            # read the posting instead of guessing from the title.
+            self.bodies[job_id] = text
 
     def run_screen(self, description, **cfg_changes):
         store = self.FakeStore()
